@@ -4,6 +4,7 @@
 package test
 
 import (
+	"context"
 	"fmt"
 	"github.com/go-yaaf/yaaf-common-postgresql/postgresql"
 	"github.com/go-yaaf/yaaf-common/database"
@@ -66,12 +67,12 @@ func (s *PostgresqlTestSuite) TearDownSuite() {
 func (s *PostgresqlTestSuite) createSUT() database.IDatabase {
 
 	dbURI := fmt.Sprintf("postgres://%s:%s@localhost:%s/%s", dbUser, dbPwd, dbPort, dbName)
-	sut, err := postgresql.NewPostgresDatabase(dbURI)
+	sut, err := postgresql.NewPostgresDatabase(context.Background(), dbURI)
 	if err != nil {
 		panic(any(err))
 	}
 
-	if err := sut.Ping(5, 5); err != nil {
+	if err := sut.Ping(context.Background(), 5, 5); err != nil {
 		fmt.Println("error pinging database")
 		panic(any(err))
 	}
@@ -79,11 +80,11 @@ func (s *PostgresqlTestSuite) createSUT() database.IDatabase {
 	// Create schema
 	schema := make(map[string][]string)
 	schema["hero"] = []string{"name"}
-	err = sut.ExecuteDDL(schema)
+	err = sut.ExecuteDDL(context.Background(), schema)
 	assert.Nil(s.T(), err)
 
 	// Insert test data
-	if affected, err := sut.BulkUpsert(list_of_heroes); err != nil {
+	if affected, err := sut.BulkUpsert(context.Background(), list_of_heroes); err != nil {
 		panic(any(err))
 	} else {
 		fmt.Println(affected)
@@ -94,11 +95,11 @@ func (s *PostgresqlTestSuite) createSUT() database.IDatabase {
 // TestDatabaseSet operation
 func (s *PostgresqlTestSuite) TestDatabaseSet() {
 	sut := s.createSUT()
-	list, er := sut.List(NewHero, []string{"1", "2", "3", "4"})
+	list, er := sut.List(context.Background(), NewHero, []string{"1", "2", "3", "4"})
 	assert.Nil(s.T(), er)
 	assert.Equal(s.T(), 4, len(list))
 
-	group, total, err := sut.Query(NewHero).GroupCount("key")
+	group, total, err := sut.Query(NewHero).GroupCount(context.Background(), "key")
 
 	assert.Nil(s.T(), err)
 	assert.NotEqual(s.T(), total, 0)
