@@ -5,8 +5,12 @@ package postgresql
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -17,73 +21,78 @@ import (
 
 	"cloud.google.com/go/cloudsqlconn"
 	"github.com/go-yaaf/yaaf-common/config"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
-
 	"github.com/go-yaaf/yaaf-common/database"
-	. "github.com/go-yaaf/yaaf-common/entity"
+	"github.com/go-yaaf/yaaf-common/entity"
 	"github.com/go-yaaf/yaaf-common/logger"
 	"github.com/go-yaaf/yaaf-common/messaging"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // region Database store definitions -----------------------------------------------------------------------------------
 
+// PostgresDatabase implements database.IDatabase and database.IDatastore on top of PostgreSQL JSONB tables.
 type PostgresDatabase struct {
 	poolDb *pgxpool.Pool
 	bus    messaging.IMessageBus
 	uri    string
+	dialer io.Closer
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 const (
-	sqlInsert             = `INSERT INTO "%s" (id, data) VALUES ($1, $2)`
-	sqlUpdate             = `UPDATE "%s" SET data = $2 WHERE id = $1`
-	sqlUpsert             = `INSERT INTO "%s" (id, data) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET data = $2`
-	sqlDelete             = `DELETE FROM "%s" WHERE id = $1`
-	sqlBulkDelete         = `DELETE FROM "%s" WHERE id = ANY($1)`
-	sqlUpdateField        = `UPDATE "%s" SET data = jsonb_set(data, '{%s}', '"%s"', true) WHERE id = '%s'`
-	sqlUpdateNumericField = `UPDATE "%s" SET data = jsonb_set(data, '{%s}', '%d', true) WHERE id = '%s'`
-	ddlDropTable          = `DROP TABLE IF EXISTS "%s" CASCADE`
-	ddlCreateTable        = `CREATE TABLE IF NOT EXISTS "%s" (id character varying PRIMARY KEY NOT NULL, data jsonb NOT NULL default '{}')`
-	ddlCreateIndex        = `CREATE INDEX IF NOT EXISTS %s_%s_idx ON "%s" USING BTREE ((data->>'%s'))`
-	ddlPurgeTable         = `TRUNCATE "%s" RESTART IDENTITY CASCADE`
+	sqlInsert      = `INSERT INTO "%s" (id, data) VALUES ($1, $2)`
+	sqlUpdate      = `UPDATE "%s" SET data = $2 WHERE id = $1`
+	sqlUpsert      = `INSERT INTO "%s" (id, data) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET data = $2`
+	sqlDelete      = `DELETE FROM "%s" WHERE id = $1`
+	sqlBulkDelete  = `DELETE FROM "%s" WHERE id = ANY($1)`
+	ddlDropTable   = `DROP TABLE IF EXISTS "%s" CASCADE`
+	ddlCreateTable = `CREATE TABLE IF NOT EXISTS "%s" (id character varying PRIMARY KEY NOT NULL, data jsonb NOT NULL default '{}')`
+	ddlCreateIndex = `CREATE INDEX IF NOT EXISTS "%s_%s_idx" ON "%s" USING BTREE ((data->>'%s'))`
+	ddlPurgeTable  = `TRUNCATE "%s" RESTART IDENTITY CASCADE`
 )
 
 // endregion
 
 // region Factory method for Database store ----------------------------------------------------------------------------
 
-// NewPostgresStore factory method for datastore
-// param: URI - represents the database connection string in the format of: postgresql://user:password@host:port/database_name?application_name
-// return: IDatabase instance, error
-func NewPostgresStore(URI string) (dbs database.IDatastore, err error) {
-	return createPostgresDatabase(URI)
+// NewPostgresStore creates a new PostgreSQL-backed database.IDatastore.
+// URI is a connection string in the format:
+// postgresql://user:password@host:port/database_name?application_name=...
+func NewPostgresStore(ctx context.Context, URI string) (dbs database.IDatastore, err error) {
+	return createPostgresDatabase(ctx, URI)
 }
 
-// NewPostgresDatabase factory method for database
-// param: URI - represents the database connection string in the format of: postgresql://user:password@host:port/database_name?application_name
-// return: IDatabase instance, error
-func NewPostgresDatabase(URI string) (dbs database.IDatabase, err error) {
-	return createPostgresDatabase(URI)
+// NewPostgresDatabase creates a new PostgreSQL-backed database.IDatabase.
+// URI is a connection string in the format:
+// postgresql://user:password@host:port/database_name?application_name=...
+func NewPostgresDatabase(ctx context.Context, URI string) (dbs database.IDatabase, err error) {
+	return createPostgresDatabase(ctx, URI)
 }
 
-// NewPostgresDatabaseWithMessageBus factory method for database with injected message bus
-// param: URI - represents the database connection string in the format of: postgresql://user:password@host:port/database_name?application_name
-// return: IDatabase instance, error
-func NewPostgresDatabaseWithMessageBus(URI string, bus messaging.IMessageBus) (dbs database.IDatabase, err error) {
+// NewPostgresDatabaseWithMessageBus creates a new PostgreSQL-backed database.IDatabase
+// that publishes entity change events to the supplied messaging.IMessageBus.
+func NewPostgresDatabaseWithMessageBus(ctx context.Context, URI string, bus messaging.IMessageBus) (dbs database.IDatabase, err error) {
 	var db *PostgresDatabase
-	if db, err = createPostgresDatabase(URI); err != nil {
-		return
+	if db, err = createPostgresDatabase(ctx, URI); err != nil {
+		return nil, err
 	}
 	db.bus = bus
 	return db, nil
 }
 
-func createPostgresDatabase(dbUri string) (dbs *PostgresDatabase, err error) {
+func createPostgresDatabase(ctx context.Context, dbUri string) (dbs *PostgresDatabase, err error) {
+	ctx = normalizeContext(ctx)
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	var (
 		connStr  string
 		poolCfg  *pgxpool.Config
 		poolConn *pgxpool.Pool
+		dialer   io.Closer
 	)
 
 	// Ensure driver name
@@ -92,7 +101,7 @@ func createPostgresDatabase(dbUri string) (dbs *PostgresDatabase, err error) {
 	}
 
 	if poolCfg, err = pgxpool.ParseConfig(connStr); err != nil {
-		return
+		return nil, err
 	}
 
 	poolCfg.MaxConns = int32(config.Get().MaxDbConnections())
@@ -106,48 +115,84 @@ func createPostgresDatabase(dbUri string) (dbs *PostgresDatabase, err error) {
 		logger.Debug("client db connection closed.")
 	}
 
-	//try to get connection name. If we got one non-empty,
-	//means we are connection via cloud-sql-proxy-connector-go
+	// If an RDS/Cloud SQL instance name is configured, dial via cloud-sql-proxy-connector-go.
 	dbConnName := config.Get().RdsInstanceName()
-
 	if dbConnName != "" {
-		var d *cloudsqlconn.Dialer
-
-		d, err = cloudsqlconn.NewDialer(context.Background())
-
-		if err != nil {
-			return
+		d, dialErr := cloudsqlconn.NewDialer(ctx)
+		if dialErr != nil {
+			return nil, dialErr
 		}
+		dialer = d
 
-		poolCfg.ConnConfig.DialFunc = func(ctx context.Context, _ string, _ string) (net.Conn, error) {
-			return d.Dial(ctx, dbConnName)
+		poolCfg.ConnConfig.DialFunc = func(dialCtx context.Context, _ string, _ string) (net.Conn, error) {
+			return d.Dial(dialCtx, dbConnName)
 		}
 	}
 
-	if poolConn, err = pgxpool.NewWithConfig(context.Background(), poolCfg); err != nil {
-		return
+	if poolConn, err = pgxpool.NewWithConfig(ctx, poolCfg); err != nil {
+		if dialer != nil {
+			_ = dialer.Close()
+		}
+		return nil, err
 	}
 
-	if err = poolConn.Ping(context.Background()); err != nil {
-		return
+	if err = poolConn.Ping(ctx); err != nil {
+		poolConn.Close()
+		if dialer != nil {
+			_ = dialer.Close()
+		}
+		return nil, err
 	}
-	dbs = &PostgresDatabase{poolDb: poolConn, uri: dbUri}
-	return
+
+	// Decouple lifecycle context from startup ctx so a short startup timeout
+	// does not cancel future Subscribe listeners.
+	dbCtx, dbCancel := context.WithCancel(context.Background())
+	dbs = &PostgresDatabase{
+		poolDb: poolConn,
+		uri:    dbUri,
+		dialer: dialer,
+		ctx:    dbCtx,
+		cancel: dbCancel,
+	}
+	return dbs, nil
 }
 
-// convertConnectionString Convert URI style connection to DB connection string in the format of:
-// postgres://user:password@host:port/database_name
-// param: dbUri - The database URI
-// return: driver name, connection string, error
+// quoteLibpqValue quotes a libpq keyword/value connection string value so special
+// characters (spaces, quotes, backslashes) cannot inject additional parameters.
+func quoteLibpqValue(v string) string {
+	var b strings.Builder
+	b.Grow(len(v) + 2)
+	b.WriteByte('\'')
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if c == '\\' || c == '\'' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(c)
+	}
+	b.WriteByte('\'')
+	return b.String()
+}
+
+// convertConnectionString converts a URI-style connection string to a libpq key=value string.
+// URI format: postgres://user:password@host:port/database_name
+// Returns: driver name, connection string, error.
 func convertConnectionString(dbUri string) (driver string, connStr string, err error) {
 	uri, err := url.Parse(strings.TrimSpace(dbUri))
 	if err != nil {
-		// Do not echo the raw URI - it may contain the password.
-		return "", "", fmt.Errorf("database URI parsing failed: %s", err.Error())
+		// Unwrap *url.Error so the raw URI (which may contain credentials) is never echoed.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			return "", "", fmt.Errorf("database URI parsing failed: %w", urlErr.Err)
+		}
+		return "", "", fmt.Errorf("database URI parsing failed")
 	}
 
-	usr := uri.User.Username()
-	pwd, _ := uri.User.Password()
+	var usr, pwd string
+	if uri.User != nil {
+		usr = uri.User.Username()
+		pwd, _ = uri.User.Password()
+	}
 
 	driver = strings.ToLower(uri.Scheme)
 	if driver == "postgresql" {
@@ -158,7 +203,7 @@ func convertConnectionString(dbUri string) (driver string, connStr string, err e
 		return "", "", fmt.Errorf("schema for postgresql database must be: postgres")
 	}
 
-	dbName := strings.TrimPrefix(uri.Path, "/") // Remove slash
+	dbName := strings.TrimPrefix(uri.Path, "/")
 
 	// Set default values
 	host := uri.Host
@@ -167,17 +212,15 @@ func convertConnectionString(dbUri string) (driver string, connStr string, err e
 		host, port, err = net.SplitHostPort(uri.Host)
 		if err != nil {
 			// uri.Redacted() masks the password in the URI.
-			return "", "", fmt.Errorf("URI: %s host:port parsing failed: %s", uri.Redacted(), err.Error())
+			return "", "", fmt.Errorf("URI %s host:port parsing failed: %w", uri.Redacted(), err)
 		}
 	}
 
 	// Get the app name
-	appName := ""
 	params := uri.Query()
-	if _, ok := params["application_name"]; ok {
-		appName = params["application_name"][0]
-	} else if _, ok := params["ApplicationName"]; ok {
-		appName = params["ApplicationName"][0]
+	appName := params.Get("application_name")
+	if appName == "" {
+		appName = params.Get("ApplicationName")
 	}
 
 	// Honor the sslmode provided in the URI; default to a secure mode.
@@ -188,23 +231,43 @@ func convertConnectionString(dbUri string) (driver string, connStr string, err e
 		sslMode = v
 	}
 
-	// if application_name parameter is not provided, get it from the executable name
-	if len(appName) == 0 {
-		executablePath := os.Args[0]            // Gets the path of the currently running executable
-		appName = filepath.Base(executablePath) // Extracts the executable name from the path
+	// If application_name parameter is not provided, fall back to the executable name.
+	if len(appName) == 0 && len(os.Args) > 0 {
+		appName = filepath.Base(os.Args[0])
 	}
 
-	connStr = fmt.Sprintf("host=%s port=%s dbname=%s user=%s password=%s sslmode=%s application_name=%s",
-		host, port, dbName, usr, pwd, sslMode, appName)
+	connStr = fmt.Sprintf(
+		"host=%s port=%s dbname=%s user=%s password=%s sslmode=%s application_name=%s",
+		quoteLibpqValue(host),
+		quoteLibpqValue(port),
+		quoteLibpqValue(dbName),
+		quoteLibpqValue(usr),
+		quoteLibpqValue(pwd),
+		quoteLibpqValue(sslMode),
+		quoteLibpqValue(appName),
+	)
 
 	return "pgx", connStr, nil
 }
 
-// Ping Test database connectivity
-//
-// param: retries - how many retries are required (max 10)
-// param: intervalInSeconds - time interval (in seconds) between retries (max 60)
-func (dbs *PostgresDatabase) Ping(retries uint, intervalInSeconds uint) error {
+// normalizeContext returns ctx if non-nil, otherwise context.Background().
+func normalizeContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+// Ping tests database connectivity with up to retries attempts (capped at 10)
+// separated by intervalInSeconds seconds (capped at 60).
+func (dbs *PostgresDatabase) Ping(ctx context.Context, retries uint, intervalInSeconds uint) error {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if dbs.poolDb == nil {
+		return fmt.Errorf("database pool is not initialized")
+	}
 
 	if retries > 10 {
 		retries = 10
@@ -214,61 +277,105 @@ func (dbs *PostgresDatabase) Ping(retries uint, intervalInSeconds uint) error {
 		intervalInSeconds = 60
 	}
 
+	var lastErr error
 	for try := 1; try <= int(retries); try++ {
-		err := dbs.poolDb.Ping(context.Background())
+		err := dbs.poolDb.Ping(ctx)
 		if err == nil {
 			return nil
 		}
+		lastErr = err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 
-		// In case of failure, sleep and try again after 10 seconds
-		logger.Debug("ping to database failed try %d of 5", try)
+		// In case of failure, sleep and try again after intervalInSeconds
+		logger.Debug("ping to database failed try %d of %d", try, retries)
 
-		// time.Second
-		duration := time.Second * time.Duration(intervalInSeconds)
-		time.Sleep(duration)
+		if try < int(retries) && intervalInSeconds > 0 {
+			duration := time.Second * time.Duration(intervalInSeconds)
+			timer := time.NewTimer(duration)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	if lastErr != nil {
+		return fmt.Errorf("could not establish database connection: %w", lastErr)
 	}
 	return fmt.Errorf("could not establish database connection")
 }
 
-// Close DB and free resources
+// Close cancels background listeners, closes the connection pool, and closes any Cloud SQL dialer.
 func (dbs *PostgresDatabase) Close() error {
-	dbs.poolDb.Close()
+	if dbs.cancel != nil {
+		dbs.cancel()
+	}
+	if dbs.poolDb != nil {
+		dbs.poolDb.Close()
+	}
+	if dbs.dialer != nil {
+		return dbs.dialer.Close()
+	}
 	return nil
 }
 
-// CloneDatabase Returns a clone (copy) of the database instance
+// CloneDatabase returns a new database.IDatabase instance sharing the same URI and message bus.
 func (dbs *PostgresDatabase) CloneDatabase() (database.IDatabase, error) {
-	return NewPostgresDatabaseWithMessageBus(dbs.uri, dbs.bus)
+	return NewPostgresDatabaseWithMessageBus(context.Background(), dbs.uri, dbs.bus)
 }
 
-// CloneDatastore Returns a clone (copy) of the database instance
+// CloneDatastore returns a new database.IDatastore instance sharing the same URI.
 func (dbs *PostgresDatabase) CloneDatastore() (database.IDatastore, error) {
-	return NewPostgresStore(dbs.uri)
+	return NewPostgresStore(context.Background(), dbs.uri)
 }
 
-// Resolve table name from entity class name and shard keys
-func tableName(table string, keys ...string) (tblName string) {
+// isSafeTableName validates that a table identifier contains only letters, digits,
+// underscore, dot, and hyphen, is non-empty, <= 256 bytes, and contains no SQL comment markers.
+func isSafeTableName(name string) bool {
+	if name == "" || len(name) > 256 || strings.Contains(name, "--") {
+		return false
+	}
+	for _, r := range name {
+		if !(r == '_' || r == '.' || r == '-' ||
+			(r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
+			return false
+		}
+	}
+	return true
+}
 
+// randomTempTableName returns a collision-resistant PostgreSQL temporary table name.
+func randomTempTableName() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("failed to generate temp table name: %w", err)
+	}
+	return "ch_" + hex.EncodeToString(b[:]), nil
+}
+
+// Resolve table name from entity class name and shard keys.
+func tableName(table string, keys ...string) (tblName string) {
 	tblName = table
 
 	// If the {key} exists, replace it with keys
 	if strings.Contains(tblName, "{key}") {
 		if len(keys) == 0 {
 			idx := strings.Index(tblName, "{key}")
+			if idx == 0 {
+				return ""
+			}
 			prefix := tblName[:idx-1]
-			if strings.HasSuffix(prefix, "_") {
-				return prefix[:len(prefix)-len("_")]
-			}
-			if strings.HasSuffix(prefix, "-") {
-				return prefix[:len(prefix)-len("-")]
-			}
+			prefix = strings.TrimSuffix(prefix, "_")
+			prefix = strings.TrimSuffix(prefix, "-")
 			return prefix
-		} else {
-			return strings.ReplaceAll(table, "{key}", keys[0])
 		}
+		return strings.ReplaceAll(table, "{key}", keys[0])
 	}
 
-	// for any other use case, remove placeholders
+	// For any other use case, remove placeholders
 	if strings.Contains(tblName, "-{") {
 		idx := strings.Index(tblName, "-{")
 		return tblName[:idx]
@@ -276,106 +383,92 @@ func tableName(table string, keys ...string) (tblName string) {
 
 	// If keys are not provided, remove placeholders
 	if len(keys) == 0 {
-		if strings.Contains(tblName, "{") {
-			idx := strings.Index(tblName, "{")
+		if idx := strings.Index(tblName, "{"); idx >= 0 {
+			if idx == 0 {
+				return ""
+			}
 			return tblName[:idx-1]
-		} else {
-			return tblName
 		}
+		return tblName
 	}
-	return
+	return tblName
 }
 
-//endregion
-
-//endregion
+// endregion
 
 // region Database basic CRUD methods ----------------------------------------------------------------------------------
 
-// Get a single entity by ID
-//
-// param: factory - Entity factory
-// param: entityID - Entity id
-// param: keys - Sharding key(s) (for sharded entities and multi-tenant support)
-// return: Entity, error
-func (dbs *PostgresDatabase) Get(factory EntityFactory, entityID string, keys ...string) (result Entity, err error) {
-
-	var (
-		rows pgx.Rows
-	)
-
-	result = factory()
-
-	defer func() {
-		if err != nil {
-			if result != nil {
-				result = nil
-			}
-		}
-	}()
+// Get retrieves a single entity by ID.
+func (dbs *PostgresDatabase) Get(ctx context.Context, factory entity.EntityFactory, entityID string, keys ...string) (result entity.Entity, err error) {
+	ctx = normalizeContext(ctx)
 
 	if entityID == "" {
 		return nil, fmt.Errorf("empty entity id passed to Get operation")
 	}
 
-	SQL := fmt.Sprintf(`SELECT id, data FROM "%s" WHERE id = $1`, tableName(result.TABLE(), keys...))
-
-	if rows, err = dbs.poolDb.Query(context.Background(), SQL, entityID); err != nil {
-		return nil, err
+	result = factory()
+	tblName := tableName(result.TABLE(), keys...)
+	if !isSafeTableName(tblName) {
+		return nil, fmt.Errorf("invalid table name: %q", tblName)
 	}
 
+	SQL := fmt.Sprintf(`SELECT id, data FROM "%s" WHERE id = $1`, tblName)
+
+	rows, err := dbs.poolDb.Query(ctx, SQL, entityID)
+	if err != nil {
+		return nil, err
+	}
 	// Connection is released to pool only after rows is closed.
 	defer rows.Close()
 
 	if !rows.Next() {
+		if err = rows.Err(); err != nil {
+			return nil, err
+		}
 		return nil, fmt.Errorf("no row fetched for id: %s", entityID)
 	}
 
-	jsonDoc := JsonDoc{}
+	jsonDoc := entity.JsonDoc{}
 	if err = rows.Scan(&jsonDoc.Id, &jsonDoc.Data); err != nil {
 		return nil, err
 	}
 
-	if err = Unmarshal([]byte(jsonDoc.Data), &result); err != nil {
+	if err = entity.Unmarshal([]byte(jsonDoc.Data), &result); err != nil {
 		return nil, err
 	}
 
-	return
-}
-
-// Exists Check if entity exists by ID
-//
-// param: factory - Entity factory
-// param: entityID - Entity id
-// param: keys - Sharding key(s) (for sharded entities and multi-tenant support)
-// return: bool, error
-func (dbs *PostgresDatabase) Exists(factory EntityFactory, entityID string, keys ...string) (result bool, err error) {
-
-	var rows pgx.Rows
-
-	SQL := fmt.Sprintf(`SELECT id FROM "%s" WHERE id = $1`, tableName(factory().TABLE(), keys...))
-
-	if rows, err = dbs.poolDb.Query(context.Background(), SQL, entityID); err != nil {
-		return false, err
-	}
-	result = rows.Next()
-	rows.Close()
 	return result, nil
 }
 
-// List Get list of entities by IDs
-//
-// param: factory - Entity factory
-// param: entityIDs - List of Entity IDs
-// param: keys - Sharding key(s) (for sharded entities and multi-tenant support)
-// return: []Entity, error
-func (dbs *PostgresDatabase) List(factory EntityFactory, entityIDs []string, keys ...string) (list []Entity, err error) {
+// Exists checks whether an entity exists by ID.
+func (dbs *PostgresDatabase) Exists(ctx context.Context, factory entity.EntityFactory, entityID string, keys ...string) (result bool, err error) {
+	ctx = normalizeContext(ctx)
 
-	var (
-		rows pgx.Rows
-	)
+	tblName := tableName(factory().TABLE(), keys...)
+	if !isSafeTableName(tblName) {
+		return false, fmt.Errorf("invalid table name: %q", tblName)
+	}
 
-	list = make([]Entity, 0)
+	SQL := fmt.Sprintf(`SELECT id FROM "%s" WHERE id = $1`, tblName)
+
+	rows, err := dbs.poolDb.Query(ctx, SQL, entityID)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+
+	result = rows.Next()
+	if err = rows.Err(); err != nil {
+		return false, err
+	}
+	return result, nil
+}
+
+// List retrieves multiple entities by their IDs.
+func (dbs *PostgresDatabase) List(ctx context.Context, factory entity.EntityFactory, entityIDs []string, keys ...string) (list []entity.Entity, err error) {
+	ctx = normalizeContext(ctx)
+
+	list = make([]entity.Entity, 0, len(entityIDs))
 
 	// For empty list of ids, return empty list
 	if len(entityIDs) == 0 {
@@ -383,314 +476,301 @@ func (dbs *PostgresDatabase) List(factory EntityFactory, entityIDs []string, key
 	}
 
 	table := tableName(factory().TABLE(), keys...)
+	if !isSafeTableName(table) {
+		return nil, fmt.Errorf("invalid table name: %q", table)
+	}
+
 	SQL := fmt.Sprintf(`SELECT id, data FROM "%s" WHERE id = ANY($1)`, table)
-	if rows, err = dbs.poolDb.Query(context.Background(), SQL, entityIDs); err != nil {
-		return
+	rows, err := dbs.poolDb.Query(ctx, SQL, entityIDs)
+	if err != nil {
+		return nil, err
 	}
 	defer rows.Close()
 
 	for rows.Next() {
-		jsonDoc := JsonDoc{}
+		jsonDoc := entity.JsonDoc{}
 		if err = rows.Scan(&jsonDoc.Id, &jsonDoc.Data); err != nil {
-			return
+			return nil, err
 		}
-		entity := factory()
-		if err = Unmarshal([]byte(jsonDoc.Data), &entity); err == nil {
-			list = append(list, entity)
+		ent := factory()
+		if err = entity.Unmarshal([]byte(jsonDoc.Data), &ent); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal entity %s: %w", jsonDoc.Id, err)
 		}
+		list = append(list, ent)
 	}
-	return
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return list, nil
 }
 
-// Insert new entity
-//
-// param: entity - The entity to insert
-// return: Inserted Entity, error
-func (dbs *PostgresDatabase) Insert(entity Entity) (added Entity, err error) {
-	var (
-		result pgconn.CommandTag
-		data   []byte
-	)
+// Insert inserts a new entity into the database.
+func (dbs *PostgresDatabase) Insert(ctx context.Context, ent entity.Entity) (added entity.Entity, err error) {
+	ctx = normalizeContext(ctx)
 
-	tblName := tableName(entity.TABLE(), entity.KEY())
+	tblName := tableName(ent.TABLE(), ent.KEY())
+	if !isSafeTableName(tblName) {
+		return nil, fmt.Errorf("invalid table name: %q", tblName)
+	}
 
 	SQL := fmt.Sprintf(sqlInsert, tblName)
-	if data, err = Marshal(entity); err != nil {
-		return
+	data, err := entity.Marshal(ent)
+	if err != nil {
+		return nil, err
 	}
 
-	if result, err = dbs.poolDb.Exec(context.Background(), SQL, entity.ID(), data); err != nil {
-		return
+	result, err := dbs.poolDb.Exec(ctx, SQL, ent.ID(), data)
+	if err != nil {
+		return nil, err
 	}
 	if result.RowsAffected() == 0 {
-		err = fmt.Errorf("no row affected when inserting new entity")
+		return nil, fmt.Errorf("no row affected when inserting new entity")
 	}
-	added = entity
+	added = ent
 
 	// Publish the change
-	dbs.publishChange(AddEntity, added)
-	return
+	dbs.publishChange(ctx, entity.AddEntity, added)
+	return added, nil
 }
 
-// Update existing entity
-//
-// param: entity - The entity to update
-// return: Updated Entity, error
-func (dbs *PostgresDatabase) Update(entity Entity) (updated Entity, err error) {
+// Update modifies an existing entity in the database.
+func (dbs *PostgresDatabase) Update(ctx context.Context, ent entity.Entity) (updated entity.Entity, err error) {
+	ctx = normalizeContext(ctx)
 
-	var (
-		result pgconn.CommandTag
-		data   []byte
-	)
-
-	tblName := tableName(entity.TABLE(), entity.KEY())
-	SQL := fmt.Sprintf(sqlUpdate, tblName)
-	if data, err = Marshal(entity); err != nil {
-		return
+	tblName := tableName(ent.TABLE(), ent.KEY())
+	if !isSafeTableName(tblName) {
+		return nil, fmt.Errorf("invalid table name: %q", tblName)
 	}
 
-	if result, err = dbs.poolDb.Exec(context.Background(), SQL, entity.ID(), data); err != nil {
-		return
+	SQL := fmt.Sprintf(sqlUpdate, tblName)
+	data, err := entity.Marshal(ent)
+	if err != nil {
+		return nil, err
+	}
+
+	result, err := dbs.poolDb.Exec(ctx, SQL, ent.ID(), data)
+	if err != nil {
+		return nil, err
 	}
 	if result.RowsAffected() == 0 {
 		return nil, fmt.Errorf("no row affected when executing update operation")
 	}
-	updated = entity
+	updated = ent
 
 	// Publish the change
-	dbs.publishChange(UpdateEntity, entity)
-	return
+	dbs.publishChange(ctx, entity.UpdateEntity, ent)
+	return updated, nil
 }
 
-// Upsert Update entity or insert it if it does not exist
-//
-// param: entity - The entity to update
-// return: Updated Entity, error
-func (dbs *PostgresDatabase) Upsert(entity Entity) (updated Entity, err error) {
-	var (
-		data []byte
-	)
+// Upsert updates an entity if it exists or inserts it otherwise.
+func (dbs *PostgresDatabase) Upsert(ctx context.Context, ent entity.Entity) (updated entity.Entity, err error) {
+	ctx = normalizeContext(ctx)
 
-	tblName := tableName(entity.TABLE(), entity.KEY())
+	tblName := tableName(ent.TABLE(), ent.KEY())
+	if !isSafeTableName(tblName) {
+		return nil, fmt.Errorf("invalid table name: %q", tblName)
+	}
+
 	SQL := fmt.Sprintf(sqlUpsert, tblName)
-	if data, err = Marshal(entity); err != nil {
-		return
+	data, err := entity.Marshal(ent)
+	if err != nil {
+		return nil, err
 	}
 
-	if _, err = dbs.poolDb.Exec(context.Background(), SQL, entity.ID(), data); err != nil {
-		return
+	if _, err = dbs.poolDb.Exec(ctx, SQL, ent.ID(), data); err != nil {
+		return nil, err
 	}
 
-	updated = entity
+	updated = ent
 
 	// Publish the change
-	dbs.publishChange(UpdateEntity, entity)
-	return
+	dbs.publishChange(ctx, entity.UpdateEntity, ent)
+	return updated, nil
 }
 
-// Delete entity
-//
-// param: factory - Entity factory
-// param: entityID - Entity ID to delete
-// param: keys - Sharding key(s) (for sharded entities and multi-tenant support)
-// return: error
-func (dbs *PostgresDatabase) Delete(factory EntityFactory, entityID string, keys ...string) (err error) {
-	var (
-	//affected int64
-	//result   sql.Result
-	)
-	entity := factory()
+// Delete removes an entity by ID and publishes a delete event when a message bus is configured.
+func (dbs *PostgresDatabase) Delete(ctx context.Context, factory entity.EntityFactory, entityID string, keys ...string) (err error) {
+	ctx = normalizeContext(ctx)
+
+	ent := factory()
+	tblName := tableName(ent.TABLE(), keys...)
+	if !isSafeTableName(tblName) {
+		return fmt.Errorf("invalid table name: %q", tblName)
+	}
 
 	// Get entity
-	deleted, er := dbs.Get(factory, entityID, keys...)
-	if er != nil {
-		return er
+	deleted, err := dbs.Get(ctx, factory, entityID, keys...)
+	if err != nil {
+		return err
 	}
 
-	tblName := tableName(entity.TABLE(), keys...)
 	SQL := fmt.Sprintf(sqlDelete, tblName)
-	if _, err = dbs.poolDb.Exec(context.Background(), SQL, entityID); err != nil {
-		return
+	if _, err = dbs.poolDb.Exec(ctx, SQL, entityID); err != nil {
+		return err
 	}
-	/*
-		if affected, err = result.RowsAffected(); err != nil {
-			return
-		} else if affected == 0 {
-			return fmt.Errorf("no row affected when executing delete operation")
-		}
-	*/
+
 	// Publish the change
-	dbs.publishChange(DeleteEntity, deleted)
-	return
+	dbs.publishChange(ctx, entity.DeleteEntity, deleted)
+	return nil
 }
 
-//endregion
+// endregion
 
 // region Database bulk CRUD methods -----------------------------------------------------------------------------------
 
-// BulkInsert Insert multiple entities to database in a single transaction (all must be of the same type)
-//
-// param: entities - List of entities to insert
-// return: Number of inserted entities, error
-func (dbs *PostgresDatabase) BulkInsert(entities []Entity) (affected int64, err error) {
+// BulkInsert inserts multiple entities in a single statement (all must belong to the same table).
+func (dbs *PostgresDatabase) BulkInsert(ctx context.Context, entities []entity.Entity) (affected int64, err error) {
+	ctx = normalizeContext(ctx)
 
 	if len(entities) == 0 {
 		return 0, nil
 	}
 
-	// Get the table
 	table := tableName(entities[0].TABLE(), entities[0].KEY())
+	if !isSafeTableName(table) {
+		return 0, fmt.Errorf("invalid table name: %q", table)
+	}
+
 	valueStrings := make([]string, 0, len(entities))
 	valueArgs := make([]any, 0, len(entities)*2)
-	i := 0
-	for _, entity := range entities {
+	for i, ent := range entities {
 		valueStrings = append(valueStrings, fmt.Sprintf("($%d, $%d)", i*2+1, i*2+2))
-		valueArgs = append(valueArgs, entity.ID())
-		bytes, _ := Marshal(entity)
+		valueArgs = append(valueArgs, ent.ID())
+		bytes, mErr := entity.Marshal(ent)
+		if mErr != nil {
+			return 0, fmt.Errorf("failed to marshal entity %s: %w", ent.ID(), mErr)
+		}
 		valueArgs = append(valueArgs, string(bytes))
-		i++
 	}
 	SQL := fmt.Sprintf(`INSERT INTO "%s" (id, data) VALUES %s`, table, strings.Join(valueStrings, ","))
 
-	var (
-	//result sql.Result
-	)
-	if _, err = dbs.poolDb.Exec(context.Background(), SQL, valueArgs...); err != nil {
-		return
+	result, err := dbs.poolDb.Exec(ctx, SQL, valueArgs...)
+	if err != nil {
+		return 0, err
 	}
-	/*
-		if affected, err = result.RowsAffected(); err != nil {
-			return
-		} else if affected == 0 {
-			return affected, fmt.Errorf("no row affected when executing bulk insert operation")
-		}
-	*/
+	affected = result.RowsAffected()
 
 	// Publish the change
-	for _, entity := range entities {
-		dbs.publishChange(AddEntity, entity)
+	for _, ent := range entities {
+		dbs.publishChange(ctx, entity.AddEntity, ent)
 	}
-	return
+	return affected, nil
 }
 
-// BulkUpdate Update multiple entities to database in a single transaction (all must be of the same type)
-//
-// param: entities - List of entities to update
-// return: Number of updated entities, error
-func (dbs *PostgresDatabase) BulkUpdate(entities []Entity) (affected int64, err error) {
+// BulkUpdate updates multiple entities within a single transaction.
+func (dbs *PostgresDatabase) BulkUpdate(ctx context.Context, entities []entity.Entity) (affected int64, err error) {
+	ctx = normalizeContext(ctx)
 
 	if len(entities) == 0 {
 		return 0, nil
 	}
 
-	var (
-		tx pgx.Tx
-	)
-
-	// Start transaction
-	ctx := context.Background()
-	if tx, err = dbs.poolDb.Begin(ctx); err != nil {
-		return
+	tx, err := dbs.poolDb.Begin(ctx)
+	if err != nil {
+		return 0, err
 	}
+	defer func() {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+	}()
 
-	// Loop over entities and update each entity within the transaction scope
-	for _, entity := range entities {
-		table := tableName(entity.TABLE(), entity.KEY())
+	// Loop over entities and update each entity within the transaction scope.
+	for _, ent := range entities {
+		table := tableName(ent.TABLE(), ent.KEY())
+		if !isSafeTableName(table) {
+			return 0, fmt.Errorf("invalid table name: %q", table)
+		}
 		SQL := fmt.Sprintf(sqlUpdate, table)
-		data, _ := Marshal(entity)
-		if _, err = dbs.poolDb.Exec(ctx, SQL, entity.ID(), data); err != nil {
-			_ = tx.Rollback(ctx)
+		data, mErr := entity.Marshal(ent)
+		if mErr != nil {
+			return 0, fmt.Errorf("failed to marshal entity %s: %w", ent.ID(), mErr)
+		}
+		if _, err = tx.Exec(ctx, SQL, ent.ID(), data); err != nil {
 			return 0, err
 		}
 	}
 
 	// Commit the transaction
 	if err = tx.Commit(ctx); err != nil {
-		return
-	} else {
-		affected = int64(len(entities))
+		return 0, err
 	}
+	affected = int64(len(entities))
 
 	// Publish the changes
-	for _, entity := range entities {
-		dbs.publishChange(UpdateEntity, entity)
+	for _, ent := range entities {
+		dbs.publishChange(ctx, entity.UpdateEntity, ent)
 	}
-	return
+	return affected, nil
 }
 
-// BulkUpsert Upsert multiple entities to database in a single transaction (all must be of the same type)
-//
-// param: entities - List of entities to upsert
-// return: Number of updated entities, error
-func (dbs *PostgresDatabase) BulkUpsert(entities []Entity) (affected int64, err error) {
+// BulkUpsert upserts multiple entities within a single transaction.
+func (dbs *PostgresDatabase) BulkUpsert(ctx context.Context, entities []entity.Entity) (affected int64, err error) {
+	ctx = normalizeContext(ctx)
 
 	if len(entities) == 0 {
 		return 0, nil
 	}
 
-	var (
-		tx pgx.Tx
-	)
-
-	// Start transaction
-	ctx := context.Background()
-	if tx, err = dbs.poolDb.Begin(ctx); err != nil {
-		return
+	tx, err := dbs.poolDb.Begin(ctx)
+	if err != nil {
+		return 0, err
 	}
+	defer func() {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+	}()
 
-	// Loop over entities and update each entity within the transaction scope
-	for _, entity := range entities {
-		table := tableName(entity.TABLE(), entity.KEY())
+	// Loop over entities and upsert each entity within the transaction scope.
+	for _, ent := range entities {
+		table := tableName(ent.TABLE(), ent.KEY())
+		if !isSafeTableName(table) {
+			return 0, fmt.Errorf("invalid table name: %q", table)
+		}
 		SQL := fmt.Sprintf(sqlUpsert, table)
-		data, _ := Marshal(entity)
-		if _, err = dbs.poolDb.Exec(ctx, SQL, entity.ID(), data); err != nil {
-			_ = tx.Rollback(ctx)
+		data, mErr := entity.Marshal(ent)
+		if mErr != nil {
+			return 0, fmt.Errorf("failed to marshal entity %s: %w", ent.ID(), mErr)
+		}
+		if _, err = tx.Exec(ctx, SQL, ent.ID(), data); err != nil {
 			return 0, err
 		}
 	}
 
 	// Commit the transaction
 	if err = tx.Commit(ctx); err != nil {
-		return
-	} else {
-		affected = int64(len(entities))
+		return 0, err
 	}
+	affected = int64(len(entities))
 
 	// Publish the changes
-	for _, entity := range entities {
-		dbs.publishChange(UpdateEntity, entity)
+	for _, ent := range entities {
+		dbs.publishChange(ctx, entity.UpdateEntity, ent)
 	}
-	return
+	return affected, nil
 }
 
-// BulkDelete Delete multiple entities from the database in a single transaction (all must be of the same type)
-//
-// param: factory - Entity factory
-// param: entityIDs - List of entities IDs to delete
-// param: keys - Sharding key(s) (for sharded entities and multi-tenant support)
-// return: Number of deleted entities, error
-func (dbs *PostgresDatabase) BulkDelete(factory EntityFactory, entityIDs []string, keys ...string) (affected int64, err error) {
-	var (
-		result pgconn.CommandTag
-		entity = factory()
-	)
+// BulkDelete deletes multiple entities by ID in a single statement.
+func (dbs *PostgresDatabase) BulkDelete(ctx context.Context, factory entity.EntityFactory, entityIDs []string, keys ...string) (affected int64, err error) {
+	ctx = normalizeContext(ctx)
 
 	if len(entityIDs) == 0 {
 		return 0, nil
 	}
 
-	tblName := tableName(entity.TABLE(), keys...)
+	ent := factory()
+	tblName := tableName(ent.TABLE(), keys...)
+	if !isSafeTableName(tblName) {
+		return 0, fmt.Errorf("invalid table name: %q", tblName)
+	}
 
 	// Get the list of deleted entities (for notification)
-	deleted, e := dbs.List(factory, entityIDs, keys...)
-	if e != nil {
-		return 0, e
+	deleted, err := dbs.List(ctx, factory, entityIDs, keys...)
+	if err != nil {
+		return 0, err
 	}
 
 	SQL := fmt.Sprintf(sqlBulkDelete, tblName)
-
-	if result, err = dbs.poolDb.Exec(context.Background(), SQL, entityIDs); err != nil {
-		return
+	result, err := dbs.poolDb.Exec(ctx, SQL, entityIDs)
+	if err != nil {
+		return 0, err
 	}
 
 	affected = result.RowsAffected()
@@ -699,28 +779,25 @@ func (dbs *PostgresDatabase) BulkDelete(factory EntityFactory, entityIDs []strin
 	}
 
 	// Publish the change to the cache
-	for _, ent := range deleted {
-		dbs.publishChange(DeleteEntity, ent)
+	for _, d := range deleted {
+		dbs.publishChange(ctx, entity.DeleteEntity, d)
 	}
-	return
+	return affected, nil
 }
 
-//endregion
+// endregion
 
 // region Database set field methods -----------------------------------------------------------------------------------
 
-// SetField Update a single field of the document in a single transaction
-//
-// param: factory - Entity factory
-// param: entityID - The entity ID to update the field
-// param: field - The field name to update
-// param: value - The field value to update
-// param: keys - Sharding key(s) (for sharded entities and multi-tenant support)
-// return: error
-func (dbs *PostgresDatabase) SetField(factory EntityFactory, entityID string, field string, value any, keys ...string) (err error) {
+// SetField updates a single JSONB field on an entity by ID.
+func (dbs *PostgresDatabase) SetField(ctx context.Context, factory entity.EntityFactory, entityID string, field string, value any, keys ...string) (err error) {
+	ctx = normalizeContext(ctx)
 
-	entity := factory()
-	tblName := tableName(entity.TABLE(), keys...)
+	ent := factory()
+	tblName := tableName(ent.TABLE(), keys...)
+	if !isSafeTableName(tblName) {
+		return fmt.Errorf("invalid table name: %q", tblName)
+	}
 
 	// Field names cannot be bind parameters, so validate as a safe identifier.
 	if !isSafeFieldName(field) {
@@ -736,102 +813,98 @@ func (dbs *PostgresDatabase) SetField(factory EntityFactory, entityID string, fi
 
 	SQL := fmt.Sprintf(`UPDATE "%s" SET data = jsonb_set(data, '{%s}', $1::jsonb, false) WHERE id = $2`, tblName, field)
 
-	if _, err = dbs.poolDb.Exec(context.Background(), SQL, string(jsonVal), entityID); err != nil {
-		return
+	if _, err = dbs.poolDb.Exec(ctx, SQL, string(jsonVal), entityID); err != nil {
+		return err
 	}
 
 	// Get the updated entity and publish the change
-	if updated, fer := dbs.Get(factory, entityID, keys...); fer == nil {
-		dbs.publishChange(UpdateEntity, updated)
+	if updated, fer := dbs.Get(ctx, factory, entityID, keys...); fer == nil {
+		dbs.publishChange(ctx, entity.UpdateEntity, updated)
 	}
-	return
+	return nil
 }
 
-// SetFields Update some fields of the document in a single transaction
-//
-// param: factory - Entity factory
-// param: entityID - The entity ID to update the field
-// param: fields - A map of field-value pairs to update
-// param: keys - Sharding key(s) (for sharded entities and multi-tenant support)
-// return: error
-func (dbs *PostgresDatabase) SetFields(factory EntityFactory, entityID string, fields map[string]any, keys ...string) (err error) {
+// SetFields updates multiple JSONB fields on an entity by ID.
+func (dbs *PostgresDatabase) SetFields(ctx context.Context, factory entity.EntityFactory, entityID string, fields map[string]any, keys ...string) (err error) {
+	ctx = normalizeContext(ctx)
 
 	for f, v := range fields {
-		if er := dbs.SetField(factory, entityID, f, v, keys...); er != nil {
+		if er := dbs.SetField(ctx, factory, entityID, f, v, keys...); er != nil {
 			return er
 		}
 	}
 	return nil
 }
 
-// BulkSetFields Update specific field of multiple entities in a single transaction (eliminates the need to fetch - change - update)
-//
-// param: factory - Entity factory
-// param: field - The field name to update
-// param: values - The map of entity Id to field value
-// param: keys - Sharding key(s) (for sharded entities and multi-tenant support)
-// return: Number of updated entities, error
-func (dbs *PostgresDatabase) BulkSetFields(factory EntityFactory, field string, values map[string]any, keys ...string) (affected int64, error error) {
+// BulkSetFields updates a single field across multiple entities within a single transaction.
+func (dbs *PostgresDatabase) BulkSetFields(ctx context.Context, factory entity.EntityFactory, field string, values map[string]any, keys ...string) (affected int64, err error) {
+	ctx = normalizeContext(ctx)
 
 	if len(values) == 0 {
 		return 0, nil
 	}
 
-	// Field name is interpolated into the UPDATE - validate as a safe identifier.
+	// Field name and table name are interpolated into SQL - validate as safe identifiers.
 	if !isSafeFieldName(field) {
 		return 0, fmt.Errorf("invalid field name: %q", field)
+	}
+	ent := factory()
+	tblName := tableName(ent.TABLE(), keys...)
+	if !isSafeTableName(tblName) {
+		return 0, fmt.Errorf("invalid table name: %q", tblName)
 	}
 
 	// Determine the type of the field
 	sqlType := dbs.getSqlType(values)
 
-	// Create temp table to map entity to field id
-	tmpTable := fmt.Sprintf("ch%d", time.Now().UnixMilli())
-	createTmp := fmt.Sprintf("create TEMP table %s (id character varying PRIMARY KEY NOT NULL, val %s)", tmpTable, sqlType)
-	ctx := context.Background()
-	if _, err := dbs.poolDb.Exec(ctx, createTmp); err != nil {
+	// Generate a collision-free temp table name and bind all temp-table operations to one transaction/connection.
+	tmpTable, err := randomTempTableName()
+	if err != nil {
 		return 0, err
 	}
 
-	// Bulk Insert values
+	tx, err := dbs.poolDb.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+	}()
+
+	createTmp := fmt.Sprintf(`CREATE TEMP TABLE "%s" (id character varying PRIMARY KEY NOT NULL, val %s) ON COMMIT DROP`, tmpTable, sqlType)
+	if _, err = tx.Exec(ctx, createTmp); err != nil {
+		return 0, err
+	}
+
+	// Bulk insert values into the temp table
 	valueStrings := make([]string, 0, len(values))
 	valueArgs := make([]any, 0, len(values)*2)
 	i := 0
 	for id, val := range values {
 		valueStrings = append(valueStrings, fmt.Sprintf("($%d, $%d)", i*2+1, i*2+2))
-		valueArgs = append(valueArgs, id)
-		valueArgs = append(valueArgs, val)
+		valueArgs = append(valueArgs, id, val)
 		i++
 	}
-	SQL := fmt.Sprintf(`INSERT INTO "%s" (id, val) VALUES %s`, tmpTable, strings.Join(valueStrings, ","))
-
-	if _, err := dbs.poolDb.Exec(ctx, SQL, valueArgs...); err != nil {
+	insertSQL := fmt.Sprintf(`INSERT INTO "%s" (id, val) VALUES %s`, tmpTable, strings.Join(valueStrings, ","))
+	if _, err = tx.Exec(ctx, insertSQL, valueArgs...); err != nil {
 		return 0, err
 	}
 
 	// Create bulk update statement
-	entity := factory()
-	tblName := tableName(entity.TABLE(), keys...)
-
-	SQL = fmt.Sprintf("UPDATE %s SET data['%s'] = to_jsonb(%s.val) FROM %s WHERE %s.id = %s.id", tblName, field, tmpTable, tmpTable, tmpTable, tblName)
-
-	// Drop the temp table
-	defer func() {
-		DROP := fmt.Sprintf("DROP TABLE %s", tmpTable)
-		_, _ = dbs.poolDb.Exec(ctx, DROP)
-	}()
-
-	// Execute update
-	if result, err := dbs.poolDb.Exec(ctx, SQL); err != nil {
+	updateSQL := fmt.Sprintf(`UPDATE "%s" SET data['%s'] = to_jsonb("%s".val) FROM "%s" WHERE "%s".id = "%s".id`, tblName, field, tmpTable, tmpTable, tmpTable, tblName)
+	result, err := tx.Exec(ctx, updateSQL)
+	if err != nil {
 		return 0, err
-	} else {
-		return result.RowsAffected(), nil
 	}
+
+	if err = tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 // Get the SQL type of the value
 func (dbs *PostgresDatabase) getSqlType(values map[string]any) string {
-
 	typeName := "string"
 	for _, v := range values {
 		typeName = fmt.Sprintf("%T", v)
@@ -851,213 +924,185 @@ func (dbs *PostgresDatabase) getSqlType(values map[string]any) string {
 	return "bigint"
 }
 
-//endregion
+// endregion
 
 // region Database Query methods ---------------------------------------------------------------------------------------
 
-// Query Helper method to construct query
-//
-// param: factory - Entity factory
-// return: Query object
-func (dbs *PostgresDatabase) Query(factory EntityFactory) database.IQuery {
+// Query constructs a new database.IQuery builder for the given entity factory.
+func (dbs *PostgresDatabase) Query(factory entity.EntityFactory) database.IQuery {
 	return &postgresDatabaseQuery{
 		db:              dbs,
 		factory:         factory,
-		filedNameToType: entityFieldsToTypesMap(factory),
+		fieldNameToType: entityFieldsToTypesMap(factory),
 	}
 }
 
-func (dbs *PostgresDatabase) AdvancedQuery(EntityFactory) database.IAdvancedQuery {
+// AdvancedQuery is not implemented by PostgresDatabase and panics when called.
+func (dbs *PostgresDatabase) AdvancedQuery(entity.EntityFactory) database.IAdvancedQuery {
 	panic("PostgresDatabase: IAdvancedQuery interface is not implemented/supported ")
 }
 
-//endregion
+// endregion
 
 // region Database DDL methods -----------------------------------------------------------------------------------------
 
-// ExecuteDDL create table and indexes
-//
-// param: ddl - The ddl parameter is a map of strings (table names) to array of strings (list of fields to index)
-// return: error
-func (dbs *PostgresDatabase) ExecuteDDL(ddl map[string][]string) (err error) {
-
-	ctx := context.Background()
+// ExecuteDDL creates tables and BTREE JSONB expression indexes described by ddl (table -> field names).
+func (dbs *PostgresDatabase) ExecuteDDL(ctx context.Context, ddl map[string][]string) (err error) {
+	ctx = normalizeContext(ctx)
 	for table, fields := range ddl {
-
+		if !isSafeTableName(table) {
+			return fmt.Errorf("invalid table name: %q", table)
+		}
 		SQL := fmt.Sprintf(ddlCreateTable, table)
 		if _, err = dbs.poolDb.Exec(ctx, SQL); err != nil {
 			logger.Error("%s error: %s", SQL, err.Error())
-			return
+			return err
 		}
 		for _, field := range fields {
+			if !isSafeFieldName(field) {
+				return fmt.Errorf("invalid field name: %q", field)
+			}
 			SQL = fmt.Sprintf(ddlCreateIndex, table, field, table, field)
 			if _, err = dbs.poolDb.Exec(ctx, SQL); err != nil {
 				logger.Error("%s error: %s", SQL, err.Error())
-				return
+				return err
 			}
 		}
 	}
 	return nil
 }
 
-// ExecuteSQL Execute SQL command
-//
-// param: sql - The SQL command to execute
-// param: args - Statement arguments
-// return: Number of affected records, error
-func (dbs *PostgresDatabase) ExecuteSQL(sql string, args ...any) (int64, error) {
+// ExecuteSQL executes a raw SQL command using bind parameters and returns the number of affected rows.
+func (dbs *PostgresDatabase) ExecuteSQL(ctx context.Context, sql string, args ...any) (int64, error) {
+	ctx = normalizeContext(ctx)
 
-	if result, err := dbs.poolDb.Exec(context.Background(), sql, args...); err != nil {
+	result, err := dbs.poolDb.Exec(ctx, sql, args...)
+	if err != nil {
 		logger.Error("%s error: %s", sql, err.Error())
 		return 0, err
-	} else {
-		return result.RowsAffected(), nil
 	}
+	return result.RowsAffected(), nil
 }
 
-// ExecuteQuery Execute native SQL query
-func (dbs *PostgresDatabase) ExecuteQuery(source string, sql string, args ...any) ([]Json, error) {
+// ExecuteQuery executes a raw SQL query using bind parameters and returns rows as entity.Json maps.
+func (dbs *PostgresDatabase) ExecuteQuery(ctx context.Context, source string, sql string, args ...any) ([]entity.Json, error) {
+	ctx = normalizeContext(ctx)
 
-	rows, err := dbs.poolDb.Query(context.Background(), sql, args...)
+	rows, err := dbs.poolDb.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	result := make([]Json, 0)
-	for {
-		if !rows.Next() {
-			break
+	cols := rows.FieldDescriptions()
+	result := make([]entity.Json, 0)
+	for rows.Next() {
+		values, vErr := rows.Values()
+		if vErr != nil {
+			return nil, vErr
 		}
-
-		cols := rows.FieldDescriptions()
-
-		columnsData := make([]any, len(cols))
-		columnPointers := make([]any, len(cols))
-		for i := range columnsData {
-			columnPointers[i] = &columnsData[i]
-		}
-
-		//values := make([]any, len(cols))
-		//for i, _ := range cols {
-		//	values[i] = new(any)
-		//}
-
-		//if err = rows.Scan(values...); err != nil {
-		//	return nil, err
-		//}
-		if err = rows.Scan(columnPointers...); err != nil {
-			return nil, err
-		}
-
-		entry := Json{}
+		entry := make(entity.Json, len(cols))
 		for i, col := range cols {
-			val := columnPointers[i].(*any)
-			entry[col.Name] = *val
+			entry[col.Name] = values[i]
 		}
 		result = append(result, entry)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
 	}
 
 	return result, nil
 }
 
-// DropTable Drop table and indexes
-//
-// param: table - Table name to drop
-// return: error
-func (dbs *PostgresDatabase) DropTable(table string) (err error) {
+// DropTable drops the named table and its dependent objects.
+func (dbs *PostgresDatabase) DropTable(ctx context.Context, table string) (err error) {
+	ctx = normalizeContext(ctx)
+	if !isSafeTableName(table) {
+		return fmt.Errorf("invalid table name: %q", table)
+	}
 	SQL := fmt.Sprintf(ddlDropTable, table)
-	if _, err = dbs.poolDb.Exec(context.Background(), SQL); err != nil {
+	if _, err = dbs.poolDb.Exec(ctx, SQL); err != nil {
 		logger.Error("%s error: %s", SQL, err.Error())
 	}
-	return
+	return err
 }
 
-// PurgeTable Fast delete table content (truncate)
-//
-// param: table - Table name to purge
-// return: error
-func (dbs *PostgresDatabase) PurgeTable(table string) (err error) {
+// PurgeTable truncates all rows from the named table.
+func (dbs *PostgresDatabase) PurgeTable(ctx context.Context, table string) (err error) {
+	ctx = normalizeContext(ctx)
+	if !isSafeTableName(table) {
+		return fmt.Errorf("invalid table name: %q", table)
+	}
 	SQL := fmt.Sprintf(ddlPurgeTable, table)
-	if _, err = dbs.poolDb.Exec(context.Background(), SQL); err != nil {
+	if _, err = dbs.poolDb.Exec(ctx, SQL); err != nil {
 		logger.Error("%s error: %s", SQL, err.Error())
 	}
-	return
+	return err
 }
 
-//endregion
+// endregion
 
 // region PRIVATE SECTION ----------------------------------------------------------------------------------------------
 
-// publishChange Publish entity change to the message bus:
+// publishChange publishes an entity change event to the configured message bus.
 //
-//	Topic: 		ENTITY_<accountId> or ENTITY_system
-//	Payload:		The entity
-//	OpCode:		1=Add, 2=Update, 3=Delete
-//	Addressee:		The entity table name
-//	SessionId:		The shard key
-//
-// param: action - The action on the entity
-// param: entity - The changed entity
-func (dbs *PostgresDatabase) publishChange(action EntityAction, entity Entity) {
+//	Topic:     ENTITY-{Table}-{Key}
+//	Payload:   The entity
+//	OpCode:    1=Add, 2=Update, 3=Delete
+//	Addressee: The entity type name
+//	SessionId: The entity ID
+func (dbs *PostgresDatabase) publishChange(ctx context.Context, action entity.EntityAction, ent entity.Entity) {
+	ctx = normalizeContext(ctx)
 
-	if dbs.bus == nil || entity == nil {
+	if dbs.bus == nil || ent == nil {
 		return
 	}
 
-	// Set topic in the format of: ENTITY-{Table}-{Key}
-	topic := fmt.Sprintf("%s-%s-%s", messaging.EntityMessageTopic, entity.TABLE(), entity.KEY())
-	addressee := reflect.TypeOf(entity).String()
+	topic := fmt.Sprintf("%s-%s-%s", messaging.EntityMessageTopic, ent.TABLE(), ent.KEY())
+	addressee := reflect.TypeOf(ent).String()
 	idx := strings.LastIndex(addressee, ".")
 	addressee = addressee[idx+1:]
 
-	if dbs.bus != nil {
-		msg := messaging.EntityMessage{
-			BaseMessage: messaging.BaseMessage{
-				MsgTopic:     topic,
-				MsgOpCode:    int(action),
-				MsgAddressee: addressee,
-				MsgSessionId: entity.ID(),
-			},
-			MsgPayload: entity,
-		}
-		if err := dbs.bus.Publish(&msg); err != nil {
-			logger.Warn("error publishing change: %s", err.Error())
-		}
+	msg := messaging.EntityMessage{
+		BaseMessage: messaging.BaseMessage{
+			MsgTopic:     topic,
+			MsgOpCode:    int(action),
+			MsgAddressee: addressee,
+			MsgSessionId: ent.ID(),
+		},
+		MsgPayload: ent,
+	}
+	if err := dbs.bus.Publish(ctx, &msg); err != nil {
+		logger.Warn("error publishing change: %s", err.Error())
 	}
 }
 
 // endregion
 
-// region Datastore  methods -------------------------------------------------------------------------------------------
+// region Datastore methods --------------------------------------------------------------------------------------------
 
-// IndexExists tests if index exists
-func (dbs *PostgresDatabase) IndexExists(indexName string) (exists bool) {
-	// TODO: Add implementation
+// IndexExists is not implemented for PostgresDatabase and always returns false.
+func (dbs *PostgresDatabase) IndexExists(ctx context.Context, indexName string) (exists bool) {
 	return false
 }
 
-// CreateIndex creates an index (without mapping)
-func (dbs *PostgresDatabase) CreateIndex(indexName string) (name string, err error) {
-	// TODO: Add implementation
+// CreateIndex is not implemented for PostgresDatabase.
+func (dbs *PostgresDatabase) CreateIndex(ctx context.Context, indexName string) (name string, err error) {
 	return indexName, fmt.Errorf("not implemented")
 }
 
-// CreateEntityIndex creates an index of entity and add entity field mapping
-func (dbs *PostgresDatabase) CreateEntityIndex(factory EntityFactory, key string) (name string, err error) {
-	// TODO: Add implementation
+// CreateEntityIndex is not implemented for PostgresDatabase.
+func (dbs *PostgresDatabase) CreateEntityIndex(ctx context.Context, factory entity.EntityFactory, key string) (name string, err error) {
 	return key, fmt.Errorf("not implemented")
 }
 
-// ListIndices returns a list of all indices matching the pattern
-func (dbs *PostgresDatabase) ListIndices(pattern string) (map[string]int, error) {
-	// TODO: Add implementation
+// ListIndices is not implemented for PostgresDatabase.
+func (dbs *PostgresDatabase) ListIndices(ctx context.Context, pattern string) (map[string]int, error) {
 	return nil, fmt.Errorf("not implemented")
 }
 
-// DropIndex drops an index
-func (dbs *PostgresDatabase) DropIndex(indexName string) (ack bool, err error) {
-	// TODO: Add implementation
+// DropIndex is not implemented for PostgresDatabase.
+func (dbs *PostgresDatabase) DropIndex(ctx context.Context, indexName string) (ack bool, err error) {
 	return false, fmt.Errorf("not implemented")
 }
 

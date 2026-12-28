@@ -1,6 +1,7 @@
 package test
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"testing"
@@ -20,13 +21,13 @@ func TestEmptyOperator(t *testing.T) {
 	if dbURI == "" {
 		t.Skip("TEST_DB_URI not set")
 	}
-	db, err := postgresql.NewPostgresDatabase(dbURI)
+	db, err := postgresql.NewPostgresDatabase(context.Background(), dbURI)
 	require.NoError(t, err)
 
 	out, total, er := db.Query(NewUser).MatchAll(
 		database.F("name").IsEmpty(),
 		database.F("type").Eq("1"),
-	).Find()
+	).Find(context.Background())
 	require.NoError(t, er)
 	fmt.Println(total)
 	for k, v := range out {

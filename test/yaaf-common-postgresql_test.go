@@ -1,6 +1,7 @@
 package test
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
@@ -18,11 +19,11 @@ func TestGroupQuery(t *testing.T) {
 	skipCI(t)
 
 	dbURI := fmt.Sprintf("")
-	db, err := postgresql.NewPostgresDatabase(dbURI)
+	db, err := postgresql.NewPostgresDatabase(context.Background(), dbURI)
 	require.NoError(t, err)
 
 	field := "type"
-	out, total, er := db.Query(NewDevice).GroupCount(field)
+	out, total, er := db.Query(NewDevice).GroupCount(context.Background(), field)
 	require.NoError(t, er)
 	fmt.Println(total)
 	for k, v := range out {
@@ -36,7 +37,7 @@ func TestInQueryFilter(t *testing.T) {
 
 	dbURI := fmt.Sprintf("")
 
-	db, err := postgresql.NewPostgresDatabase(dbURI)
+	db, err := postgresql.NewPostgresDatabase(context.Background(), dbURI)
 	require.NoError(t, err)
 
 	accountId := "demo"
@@ -50,7 +51,7 @@ func TestInQueryFilter(t *testing.T) {
 			database.Filter("accountId").Eq(accountId),
 			//database.Filter("id").In(streamIds).If(len(streamIds) > 0),
 			database.Filter("enabled").In(enabled).If(len(enabled) > 0),
-		).Find(); er != nil {
+		).Find(context.Background()); er != nil {
 		fmt.Println("error", er)
 	} else {
 		for _, stream := range streams {
@@ -87,7 +88,7 @@ func TestContainsQuery(t *testing.T) {
 
 	dbURI := fmt.Sprintf("")
 
-	db, err := postgresql.NewPostgresDatabase(dbURI)
+	db, err := postgresql.NewPostgresDatabase(context.Background(), dbURI)
 	require.NoError(t, err)
 
 	from := 20241208000000
@@ -104,7 +105,7 @@ func TestContainsQuery(t *testing.T) {
 		).
 		Sort("placementOn").
 		Limit(1000).
-		Find(accountId)
+		Find(context.Background(), accountId)
 
 	require.NoError(t, er)
 	require.NotNil(t, result)
@@ -123,7 +124,7 @@ func TestInSubQuery(t *testing.T) {
 		t.Skip("TEST_DB_URI not set")
 	}
 
-	db, err := postgresql.NewPostgresDatabase(dbURI)
+	db, err := postgresql.NewPostgresDatabase(context.Background(), dbURI)
 	require.NoError(t, err)
 
 	accountId := "51608267"
@@ -134,7 +135,7 @@ func TestInSubQuery(t *testing.T) {
 		Filter(database.F("name").Like(search)).
 		Filter(database.F("id").InSubQuery("userId", subQuery)).
 		Limit(100).
-		Find(accountId)
+		Find(context.Background(), accountId)
 
 	require.NoError(t, er)
 	require.NotNil(t, result)
@@ -148,13 +149,13 @@ func TestFlagsQuery(t *testing.T) {
 
 	dbURI := ""
 
-	db, err := postgresql.NewPostgresDatabase(dbURI)
+	db, err := postgresql.NewPostgresDatabase(context.Background(), dbURI)
 	require.NoError(t, err)
 
 	result, total, er := db.Query(NewUser).
 		Filter(database.F("roles").WithFlag(16)).
 		Limit(100).
-		Find("")
+		Find(context.Background(), "")
 
 	require.NoError(t, er)
 	require.NotNil(t, result)
@@ -167,7 +168,7 @@ func TestQueryAccounts(t *testing.T) {
 	skipCI(t)
 
 	dbURI := fmt.Sprintf("")
-	db, err := postgresql.NewPostgresDatabase(dbURI)
+	db, err := postgresql.NewPostgresDatabase(context.Background(), dbURI)
 	require.NoError(t, err)
 
 	cb := func(in entity.Entity) (out entity.Entity) {
@@ -175,7 +176,7 @@ func TestQueryAccounts(t *testing.T) {
 		fmt.Println(key)
 		return in
 	}
-	list, total, err := db.Query(NewAccount).Limit(100000).Apply(cb).Find()
+	list, total, err := db.Query(NewAccount).Limit(100000).Apply(cb).Find(context.Background())
 	require.NoError(t, err)
 
 	fmt.Println(total)

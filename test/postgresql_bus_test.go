@@ -4,6 +4,7 @@
 package test
 
 import (
+	"context"
 	"fmt"
 	"github.com/go-yaaf/yaaf-common-postgresql/postgresql"
 	rds "github.com/go-yaaf/yaaf-common-redis/redis"
@@ -76,12 +77,12 @@ func (s *PostgresqlWithBusTestSuite) createSUT() database.IDatabase {
 	bus := s.createMessageBus(busURI)
 
 	dbURI := fmt.Sprintf("postgres://%s:%s@localhost:%s/%s", dbUser, dbPwd, dbPort, dbName)
-	sut, err := postgresql.NewPostgresDatabaseWithMessageBus(dbURI, bus)
+	sut, err := postgresql.NewPostgresDatabaseWithMessageBus(context.Background(), dbURI, bus)
 	if err != nil {
 		panic(any(err))
 	}
 
-	if err := sut.Ping(5, 5); err != nil {
+	if err := sut.Ping(context.Background(), 5, 5); err != nil {
 		fmt.Println("error pinging database")
 		panic(any(err))
 	}
@@ -89,7 +90,7 @@ func (s *PostgresqlWithBusTestSuite) createSUT() database.IDatabase {
 	// Create schema
 	schema := make(map[string][]string)
 	schema["hero"] = []string{"name"}
-	err = sut.ExecuteDDL(schema)
+	err = sut.ExecuteDDL(context.Background(), schema)
 	assert.Nil(s.T(), err)
 
 	return sut
@@ -101,7 +102,7 @@ func (s *PostgresqlWithBusTestSuite) createMessageBus(uri string) messaging.IMes
 		panic(any(err))
 	}
 
-	if err := bus.Ping(5, 5); err != nil {
+	if err := bus.Ping(context.Background(), 5, 5); err != nil {
 		fmt.Println("error pinging redis", err.Error())
 		panic(any(err))
 	}
@@ -128,7 +129,7 @@ func (s *PostgresqlWithBusTestSuite) createSubscriber(bus messaging.IMessageBus)
 	}
 
 	// subscribe
-	if subName, err := bus.Subscribe("change-logger", messaging.NewEntityMessage, changeLogger, "ENTITY*"); err != nil {
+	if subName, err := bus.Subscribe(context.Background(), "change-logger", messaging.NewEntityMessage, changeLogger, "ENTITY*"); err != nil {
 		fmt.Println("error subscribing to bus", err.Error())
 		panic(any(err))
 	} else {
@@ -147,7 +148,7 @@ func (s *PostgresqlWithBusTestSuite) TestDatabaseInsert() {
 
 	// Insert test dat
 	for _, hero := range list_of_heroes {
-		if added, err := sut.Insert(hero); err != nil {
+		if added, err := sut.Insert(context.Background(), hero); err != nil {
 			fmt.Println("fail insert hero", err.Error())
 		} else {
 			fmt.Println(added.ID(), "hero added")

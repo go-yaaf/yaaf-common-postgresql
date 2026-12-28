@@ -10,110 +10,117 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
 	"github.com/go-yaaf/yaaf-common/database"
-	. "github.com/go-yaaf/yaaf-common/entity"
-	"github.com/go-yaaf/yaaf-common/utils/collections"
+	"github.com/go-yaaf/yaaf-common/entity"
+	"github.com/jackc/pgx/v5"
 )
 
-var functions = []string{"count", "avg", "sum", "min", "max"}
+func isValidAggFunc(fn database.AggFunc) bool {
+	switch fn {
+	case database.COUNT, database.AVG, database.SUM, database.MIN, database.MAX:
+		return true
+	default:
+		return false
+	}
+}
 
 // region postgres query internal structure ----------------------------------------------------------------------------
 
 type postgresDatabaseQuery struct {
-	db              *PostgresDatabase        // A reference to the underlying IDatabase
-	factory         EntityFactory            // The entity factory method
-	allFilters      [][]database.QueryFilter // List of lists of AND filters
-	anyFilters      [][]database.QueryFilter // List of lists of OR filters
-	ascOrders       []any                    // List of fields for ASC order
-	descOrders      []any                    // List of fields for DESC order
-	callbacks       []func(in Entity) Entity // List of entity transformation callback functions
-	page            int                      // Page number (for pagination)
-	limit           int                      // Page size: how many results in a page (for pagination)
-	rangeField      string                   // Field name for range filter (must be timestamp field)
-	rangeFrom       Timestamp                // Start timestamp for range filter
-	rangeTo         Timestamp                // End timestamp for range filter
-	filedNameToType map[string]string        // Holds map of Entity's field s names to their types
-	keys            []string                 // partition keys
+	db              *PostgresDatabase                      // A reference to the underlying IDatabase
+	factory         entity.EntityFactory                   // The entity factory method
+	allFilters      [][]database.QueryFilter               // List of lists of AND filters
+	anyFilters      [][]database.QueryFilter               // List of lists of OR filters
+	ascOrders       []string                               // List of fields for ASC order
+	descOrders      []string                               // List of fields for DESC order
+	callbacks       []func(in entity.Entity) entity.Entity // List of entity transformation callback functions
+	page            int                                    // Page number (for pagination)
+	limit           int                                    // Page size: how many results in a page (for pagination)
+	rangeField      string                                 // Field name for range filter (must be timestamp field)
+	rangeFrom       entity.Timestamp                       // Start timestamp for range filter
+	rangeTo         entity.Timestamp                       // End timestamp for range filter
+	fieldNameToType map[string]string                      // Holds map of Entity's field names to their types
 }
 
 // endregion
 
 // region Query Construction Methods -----------------------------------------------------------------------------------
 
-// Apply adds a callback to apply on each result entity in the query
-func (s *postgresDatabaseQuery) Apply(cb func(in Entity) Entity) database.IQuery {
+// Apply adds a callback to apply on each result entity in the query.
+func (s *postgresDatabaseQuery) Apply(cb func(in entity.Entity) entity.Entity) database.IQuery {
 	if cb != nil {
 		s.callbacks = append(s.callbacks, cb)
 	}
 	return s
 }
 
-// Filter Add single field filter
+// Filter adds a single field filter.
 func (s *postgresDatabaseQuery) Filter(filter database.QueryFilter) database.IQuery {
-	if filter.IsActive() {
+	if filter != nil && filter.IsActive() {
 		s.allFilters = append(s.allFilters, []database.QueryFilter{filter})
 	}
 	return s
 }
 
-// Range add time frame filter on specific time field
-func (s *postgresDatabaseQuery) Range(field string, from Timestamp, to Timestamp) database.IQuery {
+// Range adds a time frame filter on a specific time field.
+func (s *postgresDatabaseQuery) Range(field string, from entity.Timestamp, to entity.Timestamp) database.IQuery {
 	s.rangeField = field
 	s.rangeFrom = from
 	s.rangeTo = to
 	return s
 }
 
-// MatchAll Add list of filters, all of them should be satisfied (AND)
+// MatchAll adds a list of filters, all of which must be satisfied (AND).
 func (s *postgresDatabaseQuery) MatchAll(filters ...database.QueryFilter) database.IQuery {
-	list := make([]database.QueryFilter, 0)
+	list := make([]database.QueryFilter, 0, len(filters))
 	for _, filter := range filters {
-		if filter.IsActive() {
+		if filter != nil && filter.IsActive() {
 			list = append(list, filter)
 		}
 	}
-	s.allFilters = append(s.allFilters, list)
+	if len(list) > 0 {
+		s.allFilters = append(s.allFilters, list)
+	}
 	return s
 }
 
-// MatchAny Add list of filters, any of them should be satisfied (OR)
+// MatchAny adds a list of filters, any of which must be satisfied (OR).
 func (s *postgresDatabaseQuery) MatchAny(filters ...database.QueryFilter) database.IQuery {
-	list := make([]database.QueryFilter, 0)
+	list := make([]database.QueryFilter, 0, len(filters))
 	for _, filter := range filters {
-		if filter.IsActive() == true {
+		if filter != nil && filter.IsActive() {
 			list = append(list, filter)
 		}
 	}
-	s.anyFilters = append(s.anyFilters, list)
+	if len(list) > 0 {
+		s.anyFilters = append(s.anyFilters, list)
+	}
 	return s
 }
 
-// Sort Add sort order by field,  expects sort parameter in the following form: field_name (Ascending) or field_name- (Descending)
+// Sort adds a sort order by field in the form: field_name / field_name+ (ASC) or field_name- (DESC).
 func (s *postgresDatabaseQuery) Sort(sort string) database.IQuery {
 	if sort == "" {
 		return s
 	}
 
-	// as a default, order will be ASC
-	if strings.HasSuffix(sort, "-") {
-		s.descOrders = append(s.descOrders, sort[0:len(sort)-1])
-	} else if strings.HasSuffix(sort, "+") {
-		s.ascOrders = append(s.ascOrders, sort[0:len(sort)-1])
+	if trimmed, ok := strings.CutSuffix(sort, "-"); ok {
+		s.descOrders = append(s.descOrders, trimmed)
+	} else if trimmed, ok := strings.CutSuffix(sort, "+"); ok {
+		s.ascOrders = append(s.ascOrders, trimmed)
 	} else {
 		s.ascOrders = append(s.ascOrders, sort)
 	}
 	return s
 }
 
-// Limit Set page size limit (for pagination)
+// Limit sets page size limit (for pagination).
 func (s *postgresDatabaseQuery) Limit(limit int) database.IQuery {
 	s.limit = limit
 	return s
 }
 
-// Page Set requested page number (used for pagination)
+// Page sets requested page number (used for pagination).
 func (s *postgresDatabaseQuery) Page(page int) database.IQuery {
 	s.page = page
 	return s
@@ -123,71 +130,75 @@ func (s *postgresDatabaseQuery) Page(page int) database.IQuery {
 
 // region QueryBuilder Execution Methods -------------------------------------------------------------------------------
 
-// List Execute a query to get list of entities by IDs (the criteria is ignored)
-func (s *postgresDatabaseQuery) List(entityIDs []string, keys ...string) (out []Entity, err error) {
+// List executes a query to get a list of entities by IDs (other criteria are ignored).
+func (s *postgresDatabaseQuery) List(ctx context.Context, entityIDs []string, keys ...string) (out []entity.Entity, err error) {
+	ctx = normalizeContext(ctx)
 
-	out = make([]Entity, 0)
-
-	result, err := s.db.List(s.factory, entityIDs, keys...)
+	result, err := s.db.List(ctx, s.factory, entityIDs, keys...)
 	if err != nil {
-		return out, err
+		return make([]entity.Entity, 0), err
 	}
 
-	// Apply filters
-	for _, entity := range result {
-		transformed := s.processCallbacks(entity)
-		if transformed != nil {
+	out = make([]entity.Entity, 0, len(result))
+	for _, ent := range result {
+		if transformed := s.processCallbacks(ent); transformed != nil {
 			out = append(out, transformed)
 		}
 	}
-	return
+	return out, nil
 }
 
-// Find Execute query based on the criteria, order and pagination
-// On each record, after the marshaling the result shall be transformed via the query callback chain
-func (s *postgresDatabaseQuery) Find(keys ...string) (out []Entity, total int64, err error) {
+// Find executes the query based on the criteria, order and pagination.
+// Each fetched entity is transformed via the query callback chain.
+func (s *postgresDatabaseQuery) Find(ctx context.Context, keys ...string) (out []entity.Entity, total int64, err error) {
+	ctx = normalizeContext(ctx)
 
-	var rows pgx.Rows
-	out = make([]Entity, 0)
+	out = make([]entity.Entity, 0)
+	tblName := tableName(s.factory().TABLE(), keys...)
+	if !isSafeTableName(tblName) {
+		return out, 0, fmt.Errorf("invalid table name: %q", tblName)
+	}
 
 	sqlState, args := s.buildStatement(keys...)
 
-	if rows, err = s.db.poolDb.Query(context.Background(), sqlState, args...); err != nil {
+	rows, err := s.db.poolDb.Query(ctx, sqlState, args...)
+	if err != nil {
 		return out, 0, err
 	}
-
-	// Scan row by row and fetch entities
-	var entity Entity
-
 	defer rows.Close()
 
 	for rows.Next() {
-
-		jsonDoc := JsonDoc{}
+		jsonDoc := entity.JsonDoc{}
 		if err = rows.Scan(&jsonDoc.Id, &jsonDoc.Data); err != nil {
-			return
+			return out, 0, err
 		}
 
-		if entity, err = s.unMarshal(&jsonDoc, nil); err != nil {
-			empty := make([]Entity, 0)
-			return empty, 0, err
+		ent, uErr := s.unMarshal(&jsonDoc, nil)
+		if uErr != nil {
+			return make([]entity.Entity, 0), 0, uErr
 		}
 
-		transformed := s.processCallbacks(entity)
-		if transformed != nil {
+		if transformed := s.processCallbacks(ent); transformed != nil {
 			out = append(out, transformed)
 		}
 	}
+	if err = rows.Err(); err != nil {
+		return out, 0, err
+	}
+
 	// Get the rows count
-	total, err = s.Count(keys...)
-	return
+	total, err = s.Count(ctx, keys...)
+	return out, total, err
 }
 
-// Select is similar to find but with ability to retrieve specific fields
-func (s *postgresDatabaseQuery) Select(fields ...string) ([]Json, error) {
+// Select executes the query and retrieves specific fields as entity.Json maps.
+func (s *postgresDatabaseQuery) Select(ctx context.Context, fields ...string) ([]entity.Json, error) {
+	ctx = normalizeContext(ctx)
 
-	// Build the SQL select
 	tblName := tableName(s.factory().TABLE())
+	if !isSafeTableName(tblName) {
+		return nil, fmt.Errorf("invalid table name: %q", tblName)
+	}
 
 	// Build the WHERE clause
 	where, args := s.buildCriteria(0)
@@ -197,9 +208,12 @@ func (s *postgresDatabaseQuery) Select(fields ...string) ([]Json, error) {
 	SQL := fmt.Sprintf(`SELECT id FROM "%s" %s %s %s`, tblName, where, order, limit)
 
 	if len(fields) > 0 {
-		fieldArr := make([]string, 0)
+		fieldArr := make([]string, 0, len(fields))
 		for i, field := range fields {
-			if strings.Contains(field, " as") {
+			if !isSafeSelectField(field) {
+				return nil, fmt.Errorf("invalid select field: %q", field)
+			}
+			if selectAsPattern.MatchString(field) {
 				fieldArr = append(fieldArr, field)
 			} else {
 				fieldArr = append(fieldArr, fmt.Sprintf("%s as field%d", field, i))
@@ -209,85 +223,102 @@ func (s *postgresDatabaseQuery) Select(fields ...string) ([]Json, error) {
 		SQL = fmt.Sprintf(`SELECT %s FROM "%s" %s %s %s`, selectFields, tblName, where, order, limit)
 	}
 
-	rows, err := s.db.poolDb.Query(context.Background(), SQL, args...)
+	rows, err := s.db.poolDb.Query(ctx, SQL, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	result := make([]Json, 0)
-	for {
-		if !rows.Next() {
-			break
+	cols := rows.FieldDescriptions()
+	result := make([]entity.Json, 0)
+	for rows.Next() {
+		values, vErr := rows.Values()
+		if vErr != nil {
+			return nil, vErr
 		}
 
-		cols := rows.FieldDescriptions()
-		values := make([]any, len(cols))
-		for i := range cols {
-			values[i] = new(string)
-		}
-
-		if err = rows.Scan(values...); err != nil {
-			return nil, err
-		}
-
-		entry := Json{}
+		entry := make(entity.Json, len(cols))
 		for i, col := range cols {
 			entry[col.Name] = values[i]
 		}
 		result = append(result, entry)
 	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
 
 	return result, nil
 }
 
-// Count Execute query based on the criteria, order and pagination
-// returns only the count of matching rows
-func (s *postgresDatabaseQuery) Count(keys ...string) (total int64, err error) {
+// Count returns only the count of rows matching the query criteria.
+func (s *postgresDatabaseQuery) Count(ctx context.Context, keys ...string) (total int64, err error) {
+	ctx = normalizeContext(ctx)
 
-	var rows pgx.Rows
+	tblName := tableName(s.factory().TABLE(), keys...)
+	if !isSafeTableName(tblName) {
+		return 0, fmt.Errorf("invalid table name: %q", tblName)
+	}
 
 	SQL, args := s.buildCountStatement("", "count", keys...)
 
-	if rows, err = s.db.poolDb.Query(context.Background(), SQL, args...); err != nil {
-		return
+	rows, err := s.db.poolDb.Query(ctx, SQL, args...)
+	if err != nil {
+		return 0, err
 	}
-
 	defer rows.Close()
+
 	if rows.Next() {
-		err = rows.Scan(&total)
+		if err = rows.Scan(&total); err != nil {
+			return 0, err
+		}
 	}
-	return
+	if err = rows.Err(); err != nil {
+		return 0, err
+	}
+	return total, nil
 }
 
-// Aggregation Execute the query based on the criteria, order and pagination and return the provided aggregation function on the field
-// supported functions: count ,avg, sum, min, max
-func (s *postgresDatabaseQuery) Aggregation(field string, function database.AggFunc, keys ...string) (value float64, err error) {
+// Aggregation executes an aggregation function (count, avg, sum, min, max) on field.
+func (s *postgresDatabaseQuery) Aggregation(ctx context.Context, field string, function database.AggFunc, keys ...string) (value float64, err error) {
+	ctx = normalizeContext(ctx)
 
-	if !collections.Include(functions, string(function)) {
+	if !isValidAggFunc(function) {
 		return 0, fmt.Errorf("function %s not supported", function)
 	}
 	if !isSafeFieldName(field) {
 		return 0, fmt.Errorf("invalid field name: %q", field)
 	}
+	tblName := tableName(s.factory().TABLE(), keys...)
+	if !isSafeTableName(tblName) {
+		return 0, fmt.Errorf("invalid table name: %q", tblName)
+	}
+
 	SQL, args := s.buildCountStatement(field, string(function), keys...)
 
-	rows, err := s.db.poolDb.Query(context.Background(), SQL, args...)
-
+	rows, err := s.db.poolDb.Query(ctx, SQL, args...)
 	if err != nil {
 		return 0, err
 	}
+	defer rows.Close()
 
 	if rows.Next() {
-		_ = rows.Scan(&value)
+		var valPtr *float64
+		if err = rows.Scan(&valPtr); err != nil {
+			return 0, err
+		}
+		if valPtr != nil {
+			value = *valPtr
+		}
 	}
-
-	rows.Close()
-	return
+	if err = rows.Err(); err != nil {
+		return 0, err
+	}
+	return value, nil
 }
 
-// GroupCount Execute the query based on the criteria, grouped by field and return count per group
-func (s *postgresDatabaseQuery) GroupCount(field string, keys ...string) (map[any]int64, int64, error) {
+// GroupCount executes the query grouped by field and returns the count per group.
+func (s *postgresDatabaseQuery) GroupCount(ctx context.Context, field string, keys ...string) (map[any]int64, int64, error) {
+	ctx = normalizeContext(ctx)
 
 	result := make(map[any]int64)
 
@@ -295,113 +326,130 @@ func (s *postgresDatabaseQuery) GroupCount(field string, keys ...string) (map[an
 		return result, 0, fmt.Errorf("invalid field name: %q", field)
 	}
 
-	// Build the group count statement
 	tblName := tableName(s.factory().TABLE(), keys...)
-	args := make([]any, 0)
-	where, args := s.buildCriteria(0)
+	if !isSafeTableName(tblName) {
+		return result, 0, fmt.Errorf("invalid table name: %q", tblName)
+	}
+
+	where, args := s.buildCriteria(0, keys...)
 	SQL := fmt.Sprintf(`SELECT count(*) cnt , data->>'%s' grp FROM "%s" %s GROUP BY grp`, field, tblName, where)
 
-	rows, err := s.db.poolDb.Query(context.Background(), SQL, args...)
-
+	rows, err := s.db.poolDb.Query(ctx, SQL, args...)
 	if err != nil {
 		return result, 0, err
 	}
+	defer rows.Close()
 
 	var count, total int64
 	var group any
 
 	for rows.Next() {
-		if er := rows.Scan(&count, &group); er == nil {
-			// If group is a number, add it as a number
-			str := fmt.Sprintf("%v", group)
-			if gNum, cErr := strconv.Atoi(str); cErr != nil {
-				result[group] = count
-			} else {
-				result[gNum] = count
-			}
-			total += count
+		if er := rows.Scan(&count, &group); er != nil {
+			return result, total, er
 		}
+		str, ok := group.(string)
+		if !ok {
+			str = fmt.Sprintf("%v", group)
+		}
+		if gNum, cErr := strconv.Atoi(str); cErr != nil {
+			result[group] = count
+		} else {
+			result[gNum] = count
+		}
+		total += count
+	}
+	if err = rows.Err(); err != nil {
+		return result, total, err
 	}
 
-	rows.Close()
 	return result, total, nil
 }
 
-// GroupAggregation Execute the query based on the criteria, order and pagination and return the aggregated value per group
-// the data point is a calculation of the provided function on the selected field, each data point includes the number of documents and the calculated value
-// the total is the sum of all calculated values in all the buckets
-// supported functions: count : avg, sum, min, max
-func (s *postgresDatabaseQuery) GroupAggregation(field string, function database.AggFunc, keys ...string) (map[any]Tuple[int64, float64], float64, error) {
+// GroupAggregation executes the query grouped by field and returns the aggregated value per group.
+// Supported functions: count, avg, sum, min, max.
+func (s *postgresDatabaseQuery) GroupAggregation(ctx context.Context, field string, function database.AggFunc, keys ...string) (map[any]entity.Tuple[int64, float64], float64, error) {
+	ctx = normalizeContext(ctx)
 
-	if !collections.Include(functions, string(function)) {
+	if !isValidAggFunc(function) {
 		return nil, 0, fmt.Errorf("function %s not supported", function)
 	}
 	if !isSafeFieldName(field) {
 		return nil, 0, fmt.Errorf("invalid field name: %q", field)
 	}
-	result := make(map[any]Tuple[int64, float64])
-	total := float64(0)
-
-	// Build the group count statement
 	tblName := tableName(s.factory().TABLE(), keys...)
-	args := make([]any, 0)
-	where, args := s.buildCriteria(0)
+	if !isSafeTableName(tblName) {
+		return nil, 0, fmt.Errorf("invalid table name: %q", tblName)
+	}
+
+	result := make(map[any]entity.Tuple[int64, float64])
+	var total float64
+
+	where, args := s.buildCriteria(0, keys...)
 
 	aggr := "*"
-	if function != "count" {
+	if function != database.COUNT {
 		aggr = fmt.Sprintf("(data->>'%s')::FLOAT", field)
 	}
 	SQL := fmt.Sprintf(`SELECT %s(%s) cnt , data->>'%s' grp FROM "%s" %s GROUP BY grp`, function, aggr, field, tblName, where)
 
-	rows, err := s.db.poolDb.Query(context.Background(), SQL, args...)
-
+	rows, err := s.db.poolDb.Query(ctx, SQL, args...)
 	if err != nil {
 		return result, total, err
 	}
+	defer rows.Close()
 
-	var count float64
+	var valPtr *float64
 	var group any
 
 	for rows.Next() {
-		if er := rows.Scan(&count, &group); er == nil {
-			// If group is a number, add it as a number
-			str := fmt.Sprintf("%v", group)
-			if gNum, cErr := strconv.Atoi(str); cErr != nil {
-				result[group] = Tuple[int64, float64]{Key: int64(count), Value: count}
-			} else {
-				result[gNum] = Tuple[int64, float64]{Key: int64(count), Value: count}
-			}
-			total += count
+		if er := rows.Scan(&valPtr, &group); er != nil {
+			return result, total, er
 		}
+		var count float64
+		if valPtr != nil {
+			count = *valPtr
+		}
+		str, ok := group.(string)
+		if !ok {
+			str = fmt.Sprintf("%v", group)
+		}
+		if gNum, cErr := strconv.Atoi(str); cErr != nil {
+			result[group] = entity.Tuple[int64, float64]{Key: int64(count), Value: count}
+		} else {
+			result[gNum] = entity.Tuple[int64, float64]{Key: int64(count), Value: count}
+		}
+		total += count
 	}
-	rows.Close()
+	if err = rows.Err(); err != nil {
+		return result, total, err
+	}
+
 	return result, total, nil
 }
 
-// Histogram returns a time series data points based on the time field, supported intervals: Minute, Hour, Day, week, month
-// the data point is a calculation of the provided function on the selected field, each data point includes the number of documents and the calculated value
-// the total is the sum of all calculated values in all the buckets
-// supported functions: count : avg, sum, min, max
-func (s *postgresDatabaseQuery) Histogram(field string, function database.AggFunc, timeField string, interval time.Duration, keys ...string) (map[Timestamp]Tuple[int64, float64], float64, error) {
+// Histogram returns time series data points based on timeField.
+// Supported intervals: Minute, Hour, Day, Week, Month.
+// Supported functions: count, avg, sum, min, max.
+func (s *postgresDatabaseQuery) Histogram(ctx context.Context, field string, function database.AggFunc, timeField string, interval time.Duration, keys ...string) (map[entity.Timestamp]entity.Tuple[int64, float64], float64, error) {
+	ctx = normalizeContext(ctx)
 
-	if !collections.Include(functions, string(function)) {
+	if !isValidAggFunc(function) {
 		return nil, 0, fmt.Errorf("function %s not supported", function)
 	}
-	if !isSafeFieldName(timeField) || (function != "count" && !isSafeFieldName(field)) {
+	if !isSafeFieldName(timeField) || (function != database.COUNT && !isSafeFieldName(field)) {
 		return nil, 0, fmt.Errorf("invalid field name")
 	}
-	result := make(map[Timestamp]Tuple[int64, float64])
-
-	// Build the group count statement
 	tblName := tableName(s.factory().TABLE(), keys...)
-	args := make([]any, 0)
-	where, args := s.buildCriteria(0)
+	if !isSafeTableName(tblName) {
+		return nil, 0, fmt.Errorf("invalid table name: %q", tblName)
+	}
 
-	// calculate date part
+	result := make(map[entity.Timestamp]entity.Tuple[int64, float64])
+	where, args := s.buildCriteria(0, keys...)
 	dp := s.calculateDatePart(interval)
 
 	aggr := "*"
-	if function != "count" {
+	if function != database.COUNT {
 		aggr = fmt.Sprintf("(data->>'%s')::FLOAT", field)
 	}
 
@@ -410,48 +458,58 @@ func (s *postgresDatabaseQuery) Histogram(field string, function database.AggFun
 				date_trunc('%s', to_timestamp((data->>'%s')::bigint / 1000)) dp 
 				FROM "%s" %s GROUP BY dp ORDER BY dp`, function, aggr, dp, timeField, tblName, where)
 
-	rows, err := s.db.poolDb.Query(context.Background(), SQL, args...)
+	rows, err := s.db.poolDb.Query(ctx, SQL, args...)
 	if err != nil {
 		return nil, 0, err
 	}
+	defer rows.Close()
 
-	var count, total float64
-	var ts Timestamp
+	var total float64
+	var valPtr *float64
 	var rTime time.Time
 
 	for rows.Next() {
-		if er := rows.Scan(&count, &rTime); er == nil {
-			ts = Timestamp(rTime.Unix() * 1000)
-			result[ts] = Tuple[int64, float64]{Key: int64(count), Value: count}
-			total += count
+		if er := rows.Scan(&valPtr, &rTime); er != nil {
+			return nil, 0, er
 		}
+		var count float64
+		if valPtr != nil {
+			count = *valPtr
+		}
+		ts := entity.Timestamp(rTime.Unix() * 1000)
+		result[ts] = entity.Tuple[int64, float64]{Key: int64(count), Value: count}
+		total += count
 	}
-	rows.Close()
+	if err = rows.Err(); err != nil {
+		return nil, 0, err
+	}
+
 	return result, total, nil
 }
 
-// Histogram2D returns a two-dimensional time series data points based on the time field, supported intervals: Minute, Hour, Day, week, month
-// the data point is a calculation of the provided function on the selected field
-// supported functions: count : avg, sum, min, max
-func (s *postgresDatabaseQuery) Histogram2D(field string, function database.AggFunc, dim, timeField string, interval time.Duration, keys ...string) (map[Timestamp]map[any]Tuple[int64, float64], float64, error) {
-	if !collections.Include(functions, string(function)) {
+// Histogram2D returns two-dimensional time series data points based on timeField and dim.
+// Supported intervals: Minute, Hour, Day, Week, Month.
+// Supported functions: count, avg, sum, min, max.
+func (s *postgresDatabaseQuery) Histogram2D(ctx context.Context, field string, function database.AggFunc, dim, timeField string, interval time.Duration, keys ...string) (map[entity.Timestamp]map[any]entity.Tuple[int64, float64], float64, error) {
+	ctx = normalizeContext(ctx)
+
+	if !isValidAggFunc(function) {
 		return nil, 0, fmt.Errorf("function %s not supported", function)
 	}
-	if !isSafeFieldName(timeField) || !isSafeFieldName(dim) || (function != "count" && !isSafeFieldName(field)) {
+	if !isSafeFieldName(timeField) || !isSafeFieldName(dim) || (function != database.COUNT && !isSafeFieldName(field)) {
 		return nil, 0, fmt.Errorf("invalid field name")
 	}
-	result := make(map[Timestamp]map[any]Tuple[int64, float64])
-
-	// Build the group count statement
 	tblName := tableName(s.factory().TABLE(), keys...)
-	args := make([]any, 0)
-	where, args := s.buildCriteria(0)
+	if !isSafeTableName(tblName) {
+		return nil, 0, fmt.Errorf("invalid table name: %q", tblName)
+	}
 
-	// calculate date part
+	result := make(map[entity.Timestamp]map[any]entity.Tuple[int64, float64])
+	where, args := s.buildCriteria(0, keys...)
 	dp := s.calculateDatePart(interval)
 
 	aggr := "*"
-	if function != "count" {
+	if function != database.COUNT {
 		aggr = fmt.Sprintf("(data->>'%s')::FLOAT", field)
 	}
 
@@ -460,143 +518,170 @@ func (s *postgresDatabaseQuery) Histogram2D(field string, function database.AggF
 				date_trunc('%s', to_timestamp((data->>'%s')::bigint / 1000)) dp 
 				FROM "%s" %s GROUP BY dp, dim ORDER BY dp`, function, aggr, dim, dp, timeField, tblName, where)
 
-	rows, err := s.db.poolDb.Query(context.Background(), SQL, args...)
+	rows, err := s.db.poolDb.Query(ctx, SQL, args...)
 	if err != nil {
 		return nil, 0, err
 	}
+	defer rows.Close()
 
-	var count, total float64
+	var total float64
+	var valPtr *float64
 	var dimVal int
-	var ts Timestamp
 	var rTime time.Time
 
 	for rows.Next() {
-		if er := rows.Scan(&count, &dimVal, &rTime); er == nil {
-			ts = Timestamp(rTime.Unix() * 1000)
-
-			if _, ok := result[ts]; !ok {
-				result[ts] = make(map[any]Tuple[int64, float64])
-			}
-			result[ts][dimVal] = Tuple[int64, float64]{Key: int64(count), Value: count}
-			total += count
+		if er := rows.Scan(&valPtr, &dimVal, &rTime); er != nil {
+			return nil, 0, er
 		}
+		var count float64
+		if valPtr != nil {
+			count = *valPtr
+		}
+		ts := entity.Timestamp(rTime.Unix() * 1000)
+
+		if _, ok := result[ts]; !ok {
+			result[ts] = make(map[any]entity.Tuple[int64, float64])
+		}
+		result[ts][dimVal] = entity.Tuple[int64, float64]{Key: int64(count), Value: count}
+		total += count
 	}
-	rows.Close()
+	if err = rows.Err(); err != nil {
+		return nil, 0, err
+	}
+
 	return result, total, nil
 }
 
-// FindSingle Execute query based on the where criteria to get a single (the first) result
-// After the marshaling the result shall be transformed via the query callback chain
-func (s *postgresDatabaseQuery) FindSingle(keys ...string) (entity Entity, err error) {
+// FindSingle executes the query based on the where criteria and returns the first matching entity.
+func (s *postgresDatabaseQuery) FindSingle(ctx context.Context, keys ...string) (ent entity.Entity, err error) {
+	ctx = normalizeContext(ctx)
 
-	s.limit = 1
-	sqlState, args := s.buildStatement(keys...)
-	row := s.db.poolDb.QueryRow(context.Background(), sqlState, args...)
+	tblName := tableName(s.factory().TABLE(), keys...)
+	if !isSafeTableName(tblName) {
+		return nil, fmt.Errorf("invalid table name: %q", tblName)
+	}
 
-	jsonDoc := JsonDoc{}
+	sqlState, args := s.buildStatementWithLimit(1, keys...)
+	row := s.db.poolDb.QueryRow(ctx, sqlState, args...)
+
+	jsonDoc := entity.JsonDoc{}
 	if err = row.Scan(&jsonDoc.Id, &jsonDoc.Data); err != nil {
-		return
+		return nil, err
 	}
 
-	if entity, err = s.unMarshal(&jsonDoc, nil); err != nil {
-		return
+	if ent, err = s.unMarshal(&jsonDoc, nil); err != nil {
+		return nil, err
 	}
-	entity = s.processCallbacks(entity)
-	return
+	return s.processCallbacks(ent), nil
 }
 
-// GetMap Execute query based on the criteria, order and pagination and return the results as a map of id->Entity
-func (s *postgresDatabaseQuery) GetMap(keys ...string) (out map[string]Entity, err error) {
+// GetMap executes the query and returns the results as a map of id -> entity.Entity.
+func (s *postgresDatabaseQuery) GetMap(ctx context.Context, keys ...string) (out map[string]entity.Entity, err error) {
+	ctx = normalizeContext(ctx)
 
-	var rows pgx.Rows
-
-	out = make(map[string]Entity)
+	out = make(map[string]entity.Entity)
+	tblName := tableName(s.factory().TABLE(), keys...)
+	if !isSafeTableName(tblName) {
+		return out, fmt.Errorf("invalid table name: %q", tblName)
+	}
 
 	SQL, args := s.buildStatement(keys...)
 
-	if rows, err = s.db.poolDb.Query(context.Background(), SQL, args...); err != nil {
-		return
+	var rows pgx.Rows
+	if rows, err = s.db.poolDb.Query(ctx, SQL, args...); err != nil {
+		return out, err
 	}
-
-	// Scan row by row and fetch entities
-	var entity Entity
+	defer rows.Close()
 
 	for rows.Next() {
-		jsonDoc := JsonDoc{}
-		if err := rows.Scan(&jsonDoc.Id, &jsonDoc.Data); err != nil {
+		jsonDoc := entity.JsonDoc{}
+		if err = rows.Scan(&jsonDoc.Id, &jsonDoc.Data); err != nil {
 			return nil, err
 		}
-		if entity, err = s.unMarshal(&jsonDoc, nil); err != nil {
-			return
+		ent, uErr := s.unMarshal(&jsonDoc, nil)
+		if uErr != nil {
+			return nil, uErr
 		}
-		transformed := s.processCallbacks(entity)
-		if transformed != nil {
+		if transformed := s.processCallbacks(ent); transformed != nil {
 			out[transformed.ID()] = transformed
 		}
 	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
 
-	rows.Close()
-	return
+	return out, nil
 }
 
-// GetIDs Execute query based on the where criteria, order and pagination and return the results as a list of Ids
-func (s *postgresDatabaseQuery) GetIDs(keys ...string) (out []string, err error) {
-
-	var rows pgx.Rows
+// GetIDs executes the query and returns the IDs of matching entities.
+func (s *postgresDatabaseQuery) GetIDs(ctx context.Context, keys ...string) (out []string, err error) {
+	ctx = normalizeContext(ctx)
 
 	out = make([]string, 0)
+	tblName := tableName(s.factory().TABLE(), keys...)
+	if !isSafeTableName(tblName) {
+		return out, fmt.Errorf("invalid table name: %q", tblName)
+	}
 
 	SQL, args := s.buildIdStatement(keys...)
 
-	if rows, err = s.db.poolDb.Query(context.Background(), SQL, args...); err != nil {
-		return
+	var rows pgx.Rows
+	if rows, err = s.db.poolDb.Query(ctx, SQL, args...); err != nil {
+		return out, err
 	}
+	defer rows.Close()
 
-	// Scan row by row and fetch ID
 	for rows.Next() {
-		id := ""
-		if er := rows.Scan(&id); er == nil {
-			out = append(out, id)
+		var id string
+		if er := rows.Scan(&id); er != nil {
+			return out, er
 		}
+		out = append(out, id)
+	}
+	if err = rows.Err(); err != nil {
+		return out, err
 	}
 
-	rows.Close()
-	return
+	return out, nil
 }
 
-// Delete Execute delete command based on the where criteria
-func (s *postgresDatabaseQuery) Delete(keys ...string) (total int64, err error) {
+// Delete removes entities matching the query criteria.
+func (s *postgresDatabaseQuery) Delete(ctx context.Context, keys ...string) (total int64, err error) {
+	ctx = normalizeContext(ctx)
 
 	tblName := tableName(s.factory().TABLE(), keys...)
-	where, args := s.buildCriteria(0)
-	limit := s.buildLimit()
-
-	// Build the SQL
-	SQL := fmt.Sprintf(`DELETE FROM "%s" %s %s`, tblName, where, limit)
-
-	if res, ser := s.db.poolDb.Exec(context.Background(), SQL, args...); err != nil {
-		return 0, ser
-	} else {
-		return res.RowsAffected(), nil
+	if !isSafeTableName(tblName) {
+		return 0, fmt.Errorf("invalid table name: %q", tblName)
 	}
+
+	SQL, args := s.buildDeleteStatement(keys...)
+
+	res, ser := s.db.poolDb.Exec(ctx, SQL, args...)
+	if ser != nil {
+		return 0, ser
+	}
+	return res.RowsAffected(), nil
 }
 
-// SetField Update single field of all the documents meeting the criteria in a single transaction
-func (s *postgresDatabaseQuery) SetField(field string, value any, keys ...string) (total int64, err error) {
-	fields := make(map[string]any)
-	fields[field] = value
-	return s.SetFields(fields, keys...)
+// SetField updates a single field on all documents matching the criteria.
+func (s *postgresDatabaseQuery) SetField(ctx context.Context, field string, value any, keys ...string) (total int64, err error) {
+	ctx = normalizeContext(ctx)
+	return s.SetFields(ctx, map[string]any{field: value}, keys...)
 }
 
-// SetFields Update multiple fields of all the documents meeting the criteria in a single transaction
-func (s *postgresDatabaseQuery) SetFields(fields map[string]any, keys ...string) (total int64, err error) {
+// SetFields updates multiple fields on all documents matching the criteria.
+func (s *postgresDatabaseQuery) SetFields(ctx context.Context, fields map[string]any, keys ...string) (total int64, err error) {
+	ctx = normalizeContext(ctx)
 
 	if len(fields) == 0 {
 		return 0, nil
 	}
 
-	entity := s.factory()
-	tblName := tableName(entity.TABLE(), keys...)
+	ent := s.factory()
+	tblName := tableName(ent.TABLE(), keys...)
+	if !isSafeTableName(tblName) {
+		return 0, fmt.Errorf("invalid table name: %q", tblName)
+	}
 
 	// Build a jsonb_build_object('field1', $1, 'field2', $2, ...) with every
 	// value passed as a bind parameter. Field names cannot be parameterized so
@@ -609,7 +694,6 @@ func (s *postgresDatabaseQuery) SetFields(fields map[string]any, keys ...string)
 			return 0, fmt.Errorf("invalid field name: %q", f)
 		}
 
-		// add casting: $1::int
 		if _, ok := v.(int); ok {
 			pairs = append(pairs, fmt.Sprintf("'%s', $%d::int", f, i))
 		} else {
@@ -621,26 +705,25 @@ func (s *postgresDatabaseQuery) SetFields(fields map[string]any, keys ...string)
 	}
 
 	// Build the WHERE clause, continuing the bind-parameter numbering
-	where, args := s.buildCriteria(i)
+	where, args := s.buildCriteria(i, keys...)
 	allArgs = append(allArgs, args...)
 
 	SQL := fmt.Sprintf(`UPDATE "%s" SET data = data || jsonb_build_object(%s) %s`, tblName, strings.Join(pairs, ", "), where)
 
-	if res, er := s.db.poolDb.Exec(context.Background(), SQL, allArgs...); er != nil {
+	res, er := s.db.poolDb.Exec(ctx, SQL, allArgs...)
+	if er != nil {
 		return 0, er
-	} else {
-		return res.RowsAffected(), nil
 	}
+	return res.RowsAffected(), nil
 }
 
 // endregion
 
 // region Query ToString Methods ---------------------------------------------------------------------------------------
 
-// ToString Get the string representation of the query
+// ToString returns a JSON representation of the query builder.
 func (s *postgresDatabaseQuery) ToString() string {
-	// Create Json representing the internal builder
-	if bytes, err := Marshal(s); err != nil {
+	if bytes, err := entity.Marshal(s); err != nil {
 		return err.Error()
 	} else {
 		return string(bytes)
@@ -652,24 +735,22 @@ func (s *postgresDatabaseQuery) ToString() string {
 // region Query Internal Methods ---------------------------------------------------------------------------------------
 
 // Unmarshal database Json document to Entity
-func (s *postgresDatabaseQuery) unMarshal(jsonDoc *JsonDoc, errIn error) (Entity, error) {
+func (s *postgresDatabaseQuery) unMarshal(jsonDoc *entity.JsonDoc, errIn error) (entity.Entity, error) {
 	if errIn != nil {
 		return nil, errIn
 	}
 
-	entity := s.factory()
-	if err := Unmarshal([]byte(jsonDoc.Data), &entity); err != nil {
+	ent := s.factory()
+	if err := entity.Unmarshal([]byte(jsonDoc.Data), &ent); err != nil {
 		return nil, err
-	} else {
-		return entity, nil
 	}
+	return ent, nil
 }
 
 // Transform the entity through the chain of callbacks
-func (s *postgresDatabaseQuery) processCallbacks(in Entity) (out Entity) {
+func (s *postgresDatabaseQuery) processCallbacks(in entity.Entity) (out entity.Entity) {
 	if len(s.callbacks) == 0 {
-		out = in
-		return
+		return in
 	}
 
 	tmp := in
@@ -677,31 +758,28 @@ func (s *postgresDatabaseQuery) processCallbacks(in Entity) (out Entity) {
 		out = cb(tmp)
 		if out == nil {
 			return nil
-		} else {
-			tmp = out
 		}
+		tmp = out
 	}
-	return
+	return out
 }
 
 // Calculate postgres specific date part from time Duration
 func (s *postgresDatabaseQuery) calculateDatePart(interval time.Duration) string {
-
-	// calculate date part
-	dp := "minute"
 	switch interval {
 	case time.Minute:
-		dp = "minute"
+		return "minute"
 	case time.Hour:
-		dp = "hour"
+		return "hour"
 	case time.Hour * 24:
-		dp = "day"
+		return "day"
 	case time.Hour * 24 * 7:
-		dp = "week"
+		return "week"
 	case time.Hour * 24 * 30:
-		dp = "month"
+		return "month"
+	default:
+		return "minute"
 	}
-	return dp
 }
 
 // endregion
