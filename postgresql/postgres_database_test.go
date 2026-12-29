@@ -2,6 +2,7 @@ package postgresql
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -369,6 +370,164 @@ func TestRandomTempTableName(t *testing.T) {
 		assert.False(t, dup, "generated duplicate temp table name: %s", name)
 		seen[name] = struct{}{}
 	}
+}
+
+func TestFormatCloudSQLIAMUser(t *testing.T) {
+	assert.Equal(t, "my-sa@my-proj.iam", formatCloudSQLIAMUser("my-sa@my-proj.iam.gserviceaccount.com"))
+	assert.Equal(t, "123456-compute@developer", formatCloudSQLIAMUser("123456-compute@developer.gserviceaccount.com"))
+	assert.Equal(t, "my-proj@appspot", formatCloudSQLIAMUser("my-proj@appspot.gserviceaccount.com"))
+	assert.Equal(t, "my-sa@my-proj.iam", formatCloudSQLIAMUser("  my-sa@my-proj.iam  "))
+	assert.Equal(t, "alice@example.com", formatCloudSQLIAMUser("alice@example.com"))
+}
+
+func TestParseConnectionStringIAMOptions(t *testing.T) {
+	t.Run("empty host URI without credentials", func(t *testing.T) {
+		parsed, err := parseConnectionString("postgres:///mydb")
+		require.NoError(t, err)
+		assert.Equal(t, "pgx", parsed.driver)
+		assert.Equal(t, "", parsed.user)
+		assert.Equal(t, "", parsed.password)
+		assert.False(t, parsed.hasExplicitSSLMode)
+		assert.Nil(t, parsed.iamAuth)
+	})
+
+	t.Run("explicit iam_auth true and false", func(t *testing.T) {
+		parsedTrue, err := parseConnectionString("postgres://localhost/mydb?iam_auth=true&sslmode=verify-full")
+		require.NoError(t, err)
+		require.NotNil(t, parsedTrue.iamAuth)
+		assert.True(t, *parsedTrue.iamAuth)
+		assert.True(t, parsedTrue.hasExplicitSSLMode)
+
+		parsedFalse, err := parseConnectionString("postgres://localhost/mydb?iam_auth=false")
+		require.NoError(t, err)
+		require.NotNil(t, parsedFalse.iamAuth)
+		assert.False(t, *parsedFalse.iamAuth)
+	})
+
+	t.Run("invalid iam_auth rejected", func(t *testing.T) {
+		_, err := parseConnectionString("postgres://localhost/mydb?iam_auth=notabool")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "iam_auth")
+	})
+}
+
+func TestConfigureCloudSQLPool(t *testing.T) {
+	const instance = "my-proj:us-central1:my-instance"
+	ctx := context.Background()
+
+	parse := func(t *testing.T, uri string) (parsedConnection, *pgxpool.Config) {
+		t.Helper()
+		parsed, err := parseConnectionString(uri)
+		require.NoError(t, err)
+		cfg, err := pgxpool.ParseConfig(parsed.connStr)
+		require.NoError(t, err)
+		return parsed, cfg
+	}
+
+	t.Run("direct postgres with user and password leaves config untouched", func(t *testing.T) {
+		parsed, cfg := parse(t, "postgres://alice:secret@db.example.com:5432/mydb")
+		origTLS := cfg.ConnConfig.TLSConfig
+		called := false
+		useIAM, opts, err := configureCloudSQLPool(ctx, cfg, parsed, "", func(context.Context) (string, error) {
+			called = true
+			return "", nil
+		})
+		require.NoError(t, err)
+		assert.False(t, useIAM)
+		assert.Empty(t, opts)
+		assert.False(t, called)
+		assert.Equal(t, origTLS, cfg.ConnConfig.TLSConfig)
+		assert.Equal(t, "db.example.com", cfg.ConnConfig.Host)
+		assert.Equal(t, "alice", cfg.ConnConfig.User)
+		assert.Equal(t, "secret", cfg.ConnConfig.Password)
+	})
+
+	t.Run("direct postgres rejects iam_auth=true", func(t *testing.T) {
+		parsed, cfg := parse(t, "postgres://localhost/mydb?iam_auth=true")
+		_, _, err := configureCloudSQLPool(ctx, cfg, parsed, "", nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "RDS_INSTANCE_NAME")
+	})
+
+	t.Run("cloud sql with standard user and password keeps password auth", func(t *testing.T) {
+		t.Setenv("K_SERVICE", "")
+		parsed, cfg := parse(t, "postgres://alice:secret@localhost:5432/mydb")
+		called := false
+		useIAM, opts, err := configureCloudSQLPool(ctx, cfg, parsed, instance, func(context.Context) (string, error) {
+			called = true
+			return "sa@proj.iam.gserviceaccount.com", nil
+		})
+		require.NoError(t, err)
+		assert.False(t, useIAM)
+		assert.Empty(t, opts)
+		assert.False(t, called)
+		assert.Nil(t, cfg.ConnConfig.TLSConfig)
+		assert.Equal(t, "localhost", cfg.ConnConfig.Host)
+		assert.Equal(t, "alice", cfg.ConnConfig.User)
+		assert.Equal(t, "secret", cfg.ConnConfig.Password)
+	})
+
+	t.Run("cloud sql without user and password resolves service account for IAM auth", func(t *testing.T) {
+		t.Setenv("K_SERVICE", "my-run-service")
+		for _, uri := range []string{"postgres:///mydb", "postgres://localhost:5432/mydb"} {
+			parsed, cfg := parse(t, uri)
+			called := false
+			useIAM, opts, err := configureCloudSQLPool(ctx, cfg, parsed, instance, func(context.Context) (string, error) {
+				called = true
+				return "run-sa@my-proj.iam.gserviceaccount.com", nil
+			})
+			require.NoError(t, err)
+			assert.True(t, useIAM)
+			assert.Len(t, opts, 2, "expected WithLazyRefresh and WithIAMAuthN on Cloud Run")
+			assert.True(t, called)
+			assert.Nil(t, cfg.ConnConfig.TLSConfig)
+			assert.Equal(t, "localhost", cfg.ConnConfig.Host)
+			assert.Equal(t, "run-sa@my-proj.iam", cfg.ConnConfig.User)
+			assert.Equal(t, "", cfg.ConnConfig.Password)
+		}
+	})
+
+	t.Run("cloud sql with explicit IAM user and no password skips resolver", func(t *testing.T) {
+		t.Setenv("K_SERVICE", "")
+		parsed, cfg := parse(t, "postgres://explicit-sa%40my-proj.iam.gserviceaccount.com@localhost/mydb")
+		called := false
+		useIAM, opts, err := configureCloudSQLPool(ctx, cfg, parsed, instance, func(context.Context) (string, error) {
+			called = true
+			return "", nil
+		})
+		require.NoError(t, err)
+		assert.True(t, useIAM)
+		assert.Len(t, opts, 1, "expected WithIAMAuthN")
+		assert.False(t, called)
+		assert.Equal(t, "explicit-sa@my-proj.iam", cfg.ConnConfig.User)
+		assert.Equal(t, "", cfg.ConnConfig.Password)
+	})
+
+	t.Run("cloud sql preserves explicit sslmode", func(t *testing.T) {
+		parsed, cfg := parse(t, "postgres://alice:secret@localhost/mydb?sslmode=verify-full")
+		_, _, err := configureCloudSQLPool(ctx, cfg, parsed, instance, nil)
+		require.NoError(t, err)
+		assert.NotNil(t, cfg.ConnConfig.TLSConfig)
+	})
+
+	t.Run("cloud sql with iam_auth=false disables auto IAM", func(t *testing.T) {
+		t.Setenv("K_SERVICE", "")
+		parsed, cfg := parse(t, "postgres://alice@localhost/mydb?iam_auth=false")
+		useIAM, opts, err := configureCloudSQLPool(ctx, cfg, parsed, instance, nil)
+		require.NoError(t, err)
+		assert.False(t, useIAM)
+		assert.Empty(t, opts)
+	})
+
+	t.Run("resolver error propagated", func(t *testing.T) {
+		parsed, cfg := parse(t, "postgres:///mydb")
+		sentinel := errors.New("metadata unavailable")
+		_, _, err := configureCloudSQLPool(ctx, cfg, parsed, instance, func(context.Context) (string, error) {
+			return "", sentinel
+		})
+		require.Error(t, err)
+		assert.ErrorIs(t, err, sentinel)
+	})
 }
 
 type fakeFilter struct {

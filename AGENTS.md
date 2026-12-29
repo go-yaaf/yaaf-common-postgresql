@@ -50,6 +50,8 @@ if err := db.Ping(ctx, 5, 2); err != nil {
 
 The startup `ctx` only bounds dialing/initial ping; the internal lifecycle context is decoupled so a short startup timeout does not cancel later `Subscribe` listeners.
 
+- **Cloud SQL IAM authentication:** when `config.Get().RdsInstanceName()` is set and the URI omits a password (e.g. `postgres:///mydb` or `postgres://localhost/mydb`), `cloudsqlconn.WithIAMAuthN()` is enabled automatically (and `cloudsqlconn.WithLazyRefresh()` is added on Cloud Run when `K_SERVICE` is set). If no username is supplied, the service account email is resolved from Application Default Credentials JSON (`client_email`) or the GCP metadata server and formatted for PostgreSQL IAM (stripping `.gserviceaccount.com`). Standard user/password logins remain unchanged. Override auto-detection explicitly with `?iam_auth=true` or `?iam_auth=false`. For Cloud SQL connections without an explicit `sslmode`, `pgx`'s secondary TLS handshake is disabled because `cloudsqlconn` already encrypts traffic via TLS 1.3/mTLS.
+
 ### 2. Define an entity and factory
 
 Entities implement `entity.Entity` (typically by embedding `entity.BaseEntity` or `entity.BaseEntityEx`), define `TABLE() string`, and provide an `entity.EntityFactory` (`func() entity.Entity`). Query and lookup methods take the **factory**, not an instance.

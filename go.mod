@@ -3,7 +3,9 @@ module github.com/go-yaaf/yaaf-common-postgresql
 go 1.26.12
 
 require (
+	cloud.google.com/go/auth v0.24.8
 	cloud.google.com/go/cloudsqlconn v1.27.4
+	cloud.google.com/go/compute/metadata v0.10.0
 	github.com/go-yaaf/yaaf-common v1.3.1
 	github.com/go-yaaf/yaaf-common-redis v1.3.1
 	github.com/jackc/pgx/v5 v5.14.1
@@ -11,9 +13,7 @@ require (
 )
 
 require (
-	cloud.google.com/go/auth v0.24.8 // indirect
 	cloud.google.com/go/auth/oauth2adapt v0.3.1 // indirect
-	cloud.google.com/go/compute/metadata v0.10.0 // indirect
 	cloud.google.com/go/monitoring v1.33.0 // indirect
 	cloud.google.com/go/sql v0.9.0 // indirect
 	github.com/GoogleCloudPlatform/opentelemetry-operations-go/exporter/metric v0.60.0 // indirect
