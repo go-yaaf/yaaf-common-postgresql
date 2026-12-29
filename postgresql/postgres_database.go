@@ -16,10 +16,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
+	"cloud.google.com/go/auth/credentials"
 	"cloud.google.com/go/cloudsqlconn"
+	"cloud.google.com/go/compute/metadata"
 	"github.com/go-yaaf/yaaf-common/config"
 	"github.com/go-yaaf/yaaf-common/database"
 	"github.com/go-yaaf/yaaf-common/entity"
@@ -89,18 +92,18 @@ func createPostgresDatabase(ctx context.Context, dbUri string) (dbs *PostgresDat
 	}
 
 	var (
-		connStr  string
+		parsed   parsedConnection
 		poolCfg  *pgxpool.Config
 		poolConn *pgxpool.Pool
 		dialer   io.Closer
 	)
 
-	// Ensure driver name
-	if _, connStr, err = convertConnectionString(dbUri); err != nil {
+	// Ensure driver name and parse URI parameters
+	if parsed, err = parseConnectionString(dbUri); err != nil {
 		return nil, err
 	}
 
-	if poolCfg, err = pgxpool.ParseConfig(connStr); err != nil {
+	if poolCfg, err = pgxpool.ParseConfig(parsed.connStr); err != nil {
 		return nil, err
 	}
 
@@ -115,10 +118,17 @@ func createPostgresDatabase(ctx context.Context, dbUri string) (dbs *PostgresDat
 		logger.Debug("client db connection closed.")
 	}
 
-	// If an RDS/Cloud SQL instance name is configured, dial via cloud-sql-proxy-connector-go.
+	// If a Cloud SQL instance connection name is configured, dial via cloudsqlconn.
 	dbConnName := config.Get().RdsInstanceName()
+	useIAM, dialerOpts, err := configureCloudSQLPool(ctx, poolCfg, parsed, dbConnName, defaultResolveIAMServiceAccountEmail)
+	if err != nil {
+		return nil, err
+	}
 	if dbConnName != "" {
-		d, dialErr := cloudsqlconn.NewDialer(ctx)
+		if useIAM {
+			logger.Info("connecting to Cloud SQL instance %s using IAM authentication as %s", dbConnName, poolCfg.ConnConfig.User)
+		}
+		d, dialErr := cloudsqlconn.NewDialer(ctx, dialerOpts...)
 		if dialErr != nil {
 			return nil, dialErr
 		}
@@ -174,18 +184,136 @@ func quoteLibpqValue(v string) string {
 	return b.String()
 }
 
-// convertConnectionString converts a URI-style connection string to a libpq key=value string.
-// URI format: postgres://user:password@host:port/database_name
-// Returns: driver name, connection string, error.
-func convertConnectionString(dbUri string) (driver string, connStr string, err error) {
+type parsedConnection struct {
+	driver             string
+	connStr            string
+	user               string
+	password           string
+	hasExplicitSSLMode bool
+	iamAuth            *bool
+}
+
+const cloudSQLIAMScope = "https://www.googleapis.com/auth/sqlservice.login"
+
+// formatCloudSQLIAMUser converts a GCP service account email into the PostgreSQL
+// IAM database username format by stripping the ".gserviceaccount.com" suffix.
+// Non-service-account emails (such as user emails) are returned trimmed as-is.
+func formatCloudSQLIAMUser(email string) string {
+	return strings.TrimSuffix(strings.TrimSpace(email), ".gserviceaccount.com")
+}
+
+// shouldUseIAMAuth determines whether to enable cloudsqlconn.WithIAMAuthN().
+// When iam_auth is not explicitly specified, IAM auth is enabled automatically
+// for Cloud SQL connections that omit a password, preserving standard user/password login.
+func shouldUseIAMAuth(parsed parsedConnection, dbConnName string) (bool, error) {
+	if parsed.iamAuth != nil {
+		if *parsed.iamAuth && dbConnName == "" {
+			return false, fmt.Errorf("iam_auth=true requires RDS_INSTANCE_NAME to be configured")
+		}
+		return *parsed.iamAuth, nil
+	}
+	return dbConnName != "" && parsed.password == "", nil
+}
+
+// defaultResolveIAMServiceAccountEmail resolves the active GCP service account email
+// from Application Default Credentials JSON (if present) or the Cloud Run / GCE metadata server.
+func defaultResolveIAMServiceAccountEmail(ctx context.Context) (string, error) {
+	creds, err := credentials.DetectDefault(&credentials.DetectOptions{
+		Scopes: []string{cloudSQLIAMScope},
+	})
+	if err == nil && creds != nil && len(creds.JSON()) > 0 {
+		var key struct {
+			ClientEmail string `json:"client_email"`
+		}
+		if uErr := json.Unmarshal(creds.JSON(), &key); uErr == nil && strings.TrimSpace(key.ClientEmail) != "" {
+			return strings.TrimSpace(key.ClientEmail), nil
+		}
+	}
+
+	if metadata.OnGCEWithContext(ctx) {
+		email, mErr := metadata.EmailWithContext(ctx, "default")
+		if mErr != nil {
+			return "", fmt.Errorf("failed to retrieve service account email from metadata server: %w", mErr)
+		}
+		email = strings.TrimSpace(email)
+		if email != "" {
+			return email, nil
+		}
+	}
+
+	return "", fmt.Errorf("could not determine GCP service account for Cloud SQL IAM auth; run with an attached service account or specify an IAM username in the database URI")
+}
+
+// configureCloudSQLPool updates poolCfg and builds cloudsqlconn dialer options when
+// connecting through the Cloud SQL Go Connector. For direct PostgreSQL connections
+// (dbConnName == ""), poolCfg is left untouched.
+func configureCloudSQLPool(
+	ctx context.Context,
+	poolCfg *pgxpool.Config,
+	parsed parsedConnection,
+	dbConnName string,
+	resolveEmail func(context.Context) (string, error),
+) (useIAM bool, dialerOpts []cloudsqlconn.Option, err error) {
+	useIAM, err = shouldUseIAMAuth(parsed, dbConnName)
+	if err != nil {
+		return false, nil, err
+	}
+	if dbConnName == "" {
+		return false, nil, nil
+	}
+
+	// cloudsqlconn wraps connections in TLS 1.3/mTLS itself; disable pgx's second
+	// SSL handshake unless the caller explicitly requested an sslmode in the URI.
+	if !parsed.hasExplicitSSLMode {
+		poolCfg.ConnConfig.TLSConfig = nil
+		poolCfg.ConnConfig.Fallbacks = nil
+	}
+
+	// Mirror cloudsqlconn/postgres/pgxv5 so URIs without a host (e.g. postgres:///mydb) work cleanly.
+	poolCfg.ConnConfig.Host = "localhost"
+
+	// Cloud Run throttles CPU outside requests, so lazy refresh avoids background refresh stalls.
+	if os.Getenv("K_SERVICE") != "" {
+		dialerOpts = append(dialerOpts, cloudsqlconn.WithLazyRefresh())
+	}
+
+	if useIAM {
+		dialerOpts = append(dialerOpts, cloudsqlconn.WithIAMAuthN())
+
+		// Use parsed.user (not poolCfg.ConnConfig.User, which pgx defaults to the OS user).
+		iamUser := strings.TrimSpace(parsed.user)
+		if iamUser == "" {
+			if resolveEmail == nil {
+				return false, nil, fmt.Errorf("IAM service account resolver is nil")
+			}
+			email, rErr := resolveEmail(ctx)
+			if rErr != nil {
+				return false, nil, fmt.Errorf("failed to resolve IAM database user: %w", rErr)
+			}
+			iamUser = email
+		}
+		iamUser = formatCloudSQLIAMUser(iamUser)
+		if iamUser == "" {
+			return false, nil, fmt.Errorf("resolved IAM database user is empty")
+		}
+		poolCfg.ConnConfig.User = iamUser
+		poolCfg.ConnConfig.Password = ""
+	}
+
+	return useIAM, dialerOpts, nil
+}
+
+// parseConnectionString converts a URI-style connection string to a libpq key=value string
+// along with metadata used for Cloud SQL and IAM authentication selection.
+func parseConnectionString(dbUri string) (parsedConnection, error) {
 	uri, err := url.Parse(strings.TrimSpace(dbUri))
 	if err != nil {
 		// Unwrap *url.Error so the raw URI (which may contain credentials) is never echoed.
 		var urlErr *url.Error
 		if errors.As(err, &urlErr) {
-			return "", "", fmt.Errorf("database URI parsing failed: %w", urlErr.Err)
+			return parsedConnection{}, fmt.Errorf("database URI parsing failed: %w", urlErr.Err)
 		}
-		return "", "", fmt.Errorf("database URI parsing failed")
+		return parsedConnection{}, fmt.Errorf("database URI parsing failed")
 	}
 
 	var usr, pwd string
@@ -194,13 +322,13 @@ func convertConnectionString(dbUri string) (driver string, connStr string, err e
 		pwd, _ = uri.User.Password()
 	}
 
-	driver = strings.ToLower(uri.Scheme)
+	driver := strings.ToLower(uri.Scheme)
 	if driver == "postgresql" {
 		driver = "postgres"
 	}
 
 	if driver != "postgres" {
-		return "", "", fmt.Errorf("schema for postgresql database must be: postgres")
+		return parsedConnection{}, fmt.Errorf("schema for postgresql database must be: postgres")
 	}
 
 	dbName := strings.TrimPrefix(uri.Path, "/")
@@ -212,7 +340,7 @@ func convertConnectionString(dbUri string) (driver string, connStr string, err e
 		host, port, err = net.SplitHostPort(uri.Host)
 		if err != nil {
 			// uri.Redacted() masks the password in the URI.
-			return "", "", fmt.Errorf("URI %s host:port parsing failed: %w", uri.Redacted(), err)
+			return parsedConnection{}, fmt.Errorf("URI %s host:port parsing failed: %w", uri.Redacted(), err)
 		}
 	}
 
@@ -223,12 +351,24 @@ func convertConnectionString(dbUri string) (driver string, connStr string, err e
 		appName = params.Get("ApplicationName")
 	}
 
+	// Parse optional iam_auth query flag
+	var iamAuth *bool
+	if v := params.Get("iam_auth"); v != "" {
+		b, pErr := strconv.ParseBool(v)
+		if pErr != nil {
+			return parsedConnection{}, fmt.Errorf("invalid iam_auth parameter %q: %w", v, pErr)
+		}
+		iamAuth = &b
+	}
+
 	// Honor the sslmode provided in the URI; default to a secure mode.
 	// TLS must NOT be silently disabled - that would send credentials and data
 	// in plaintext and expose the connection to MITM attacks.
 	sslMode := "require"
+	hasExplicitSSLMode := false
 	if v := params.Get("sslmode"); v != "" {
 		sslMode = v
+		hasExplicitSSLMode = true
 	}
 
 	// If application_name parameter is not provided, fall back to the executable name.
@@ -236,7 +376,7 @@ func convertConnectionString(dbUri string) (driver string, connStr string, err e
 		appName = filepath.Base(os.Args[0])
 	}
 
-	connStr = fmt.Sprintf(
+	connStr := fmt.Sprintf(
 		"host=%s port=%s dbname=%s user=%s password=%s sslmode=%s application_name=%s",
 		quoteLibpqValue(host),
 		quoteLibpqValue(port),
@@ -247,7 +387,25 @@ func convertConnectionString(dbUri string) (driver string, connStr string, err e
 		quoteLibpqValue(appName),
 	)
 
-	return "pgx", connStr, nil
+	return parsedConnection{
+		driver:             "pgx",
+		connStr:            connStr,
+		user:               usr,
+		password:           pwd,
+		hasExplicitSSLMode: hasExplicitSSLMode,
+		iamAuth:            iamAuth,
+	}, nil
+}
+
+// convertConnectionString converts a URI-style connection string to a libpq key=value string.
+// URI format: postgres://user:password@host:port/database_name
+// Returns: driver name, connection string, error.
+func convertConnectionString(dbUri string) (driver string, connStr string, err error) {
+	parsed, err := parseConnectionString(dbUri)
+	if err != nil {
+		return "", "", err
+	}
+	return parsed.driver, parsed.connStr, nil
 }
 
 // normalizeContext returns ctx if non-nil, otherwise context.Background().
