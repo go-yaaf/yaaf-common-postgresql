@@ -125,8 +125,8 @@ func createPostgresDatabase(ctx context.Context, dbUri string) (dbs *PostgresDat
 		return nil, err
 	}
 	if dbConnName != "" {
-		if useIAM {
-			logger.Info("connecting to Cloud SQL instance %s using IAM authentication as %s", dbConnName, poolCfg.ConnConfig.User)
+		if useIAM || parsed.privateIP {
+			logger.Info("connecting to Cloud SQL instance %s (iam_auth=%t, private_ip=%t, user=%s)", dbConnName, useIAM, parsed.privateIP, poolCfg.ConnConfig.User)
 		}
 		d, dialErr := cloudsqlconn.NewDialer(ctx, dialerOpts...)
 		if dialErr != nil {
@@ -191,6 +191,7 @@ type parsedConnection struct {
 	password           string
 	hasExplicitSSLMode bool
 	iamAuth            *bool
+	privateIP          bool
 }
 
 const cloudSQLIAMScope = "https://www.googleapis.com/auth/sqlservice.login"
@@ -258,6 +259,9 @@ func configureCloudSQLPool(
 	if err != nil {
 		return false, nil, err
 	}
+	if parsed.privateIP && dbConnName == "" {
+		return false, nil, fmt.Errorf("private_ip=true requires RDS_INSTANCE_NAME to be configured")
+	}
 	if dbConnName == "" {
 		return false, nil, nil
 	}
@@ -275,6 +279,10 @@ func configureCloudSQLPool(
 	// Cloud Run throttles CPU outside requests, so lazy refresh avoids background refresh stalls.
 	if os.Getenv("K_SERVICE") != "" {
 		dialerOpts = append(dialerOpts, cloudsqlconn.WithLazyRefresh())
+	}
+
+	if parsed.privateIP {
+		dialerOpts = append(dialerOpts, cloudsqlconn.WithDefaultDialOptions(cloudsqlconn.WithPrivateIP()))
 	}
 
 	if useIAM {
@@ -361,6 +369,16 @@ func parseConnectionString(dbUri string) (parsedConnection, error) {
 		iamAuth = &b
 	}
 
+	// Parse optional private_ip query flag for Cloud SQL VPC Private IP dialing
+	privateIP := false
+	if v := params.Get("private_ip"); v != "" {
+		b, pErr := strconv.ParseBool(v)
+		if pErr != nil {
+			return parsedConnection{}, fmt.Errorf("invalid private_ip parameter %q: %w", v, pErr)
+		}
+		privateIP = b
+	}
+
 	// Honor the sslmode provided in the URI; default to a secure mode.
 	// TLS must NOT be silently disabled - that would send credentials and data
 	// in plaintext and expose the connection to MITM attacks.
@@ -394,6 +412,7 @@ func parseConnectionString(dbUri string) (parsedConnection, error) {
 		password:           pwd,
 		hasExplicitSSLMode: hasExplicitSSLMode,
 		iamAuth:            iamAuth,
+		privateIP:          privateIP,
 	}, nil
 }
 

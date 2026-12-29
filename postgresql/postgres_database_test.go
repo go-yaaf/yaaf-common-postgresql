@@ -409,6 +409,20 @@ func TestParseConnectionStringIAMOptions(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "iam_auth")
 	})
+
+	t.Run("private_ip true, false, and invalid", func(t *testing.T) {
+		parsedTrue, err := parseConnectionString("postgres:///mydb?private_ip=true")
+		require.NoError(t, err)
+		assert.True(t, parsedTrue.privateIP)
+
+		parsedFalse, err := parseConnectionString("postgres:///mydb?private_ip=false")
+		require.NoError(t, err)
+		assert.False(t, parsedFalse.privateIP)
+
+		_, err = parseConnectionString("postgres:///mydb?private_ip=notabool")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "private_ip")
+	})
 }
 
 func TestConfigureCloudSQLPool(t *testing.T) {
@@ -447,6 +461,37 @@ func TestConfigureCloudSQLPool(t *testing.T) {
 		_, _, err := configureCloudSQLPool(ctx, cfg, parsed, "", nil)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "RDS_INSTANCE_NAME")
+	})
+
+	t.Run("direct postgres rejects private_ip=true", func(t *testing.T) {
+		parsed, cfg := parse(t, "postgres://alice:secret@localhost/mydb?private_ip=true")
+		_, _, err := configureCloudSQLPool(ctx, cfg, parsed, "", nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "RDS_INSTANCE_NAME")
+	})
+
+	t.Run("cloud sql with user password and private_ip=true", func(t *testing.T) {
+		t.Setenv("K_SERVICE", "")
+		parsed, cfg := parse(t, "postgres://alice:secret@localhost/mydb?private_ip=true")
+		useIAM, opts, err := configureCloudSQLPool(ctx, cfg, parsed, instance, nil)
+		require.NoError(t, err)
+		assert.False(t, useIAM)
+		assert.Len(t, opts, 1, "expected WithDefaultDialOptions(WithPrivateIP())")
+		assert.Equal(t, "alice", cfg.ConnConfig.User)
+		assert.Equal(t, "secret", cfg.ConnConfig.Password)
+	})
+
+	t.Run("cloud sql on Cloud Run with IAM auth and private_ip=true", func(t *testing.T) {
+		t.Setenv("K_SERVICE", "my-run-service")
+		parsed, cfg := parse(t, "postgres:///mydb?private_ip=true")
+		useIAM, opts, err := configureCloudSQLPool(ctx, cfg, parsed, instance, func(context.Context) (string, error) {
+			return "run-sa@my-proj.iam.gserviceaccount.com", nil
+		})
+		require.NoError(t, err)
+		assert.True(t, useIAM)
+		assert.Len(t, opts, 3, "expected WithLazyRefresh, WithDefaultDialOptions(WithPrivateIP()), and WithIAMAuthN")
+		assert.Equal(t, "run-sa@my-proj.iam", cfg.ConnConfig.User)
+		assert.Equal(t, "", cfg.ConnConfig.Password)
 	})
 
 	t.Run("cloud sql with standard user and password keeps password auth", func(t *testing.T) {
