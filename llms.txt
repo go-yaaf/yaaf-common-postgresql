@@ -27,8 +27,10 @@ yaaf-common-postgresql provides a concrete PostgreSQL implementation of the IDat
 - Avoids schema migrations for domain model changes
 
 ### Connection Options
-- Direct PostgreSQL connection via connection string
-- Cloud SQL Proxy for managed GCP instances
+- Direct PostgreSQL connection via connection string (`sslmode` defaults to `require`)
+- Cloud SQL Proxy (`cloudsqlconn`) when `RDS_INSTANCE_NAME` is set (`project:region:instance`)
+- Cloud SQL IAM authentication (`cloudsqlconn.WithIAMAuthN()`): enabled automatically when `RDS_INSTANCE_NAME` is set and the URI omits a password (resolves service account email from ADC JSON or GCP metadata server and strips `.gserviceaccount.com`); override with `?iam_auth=true|false`. Adds `WithLazyRefresh()` on Cloud Run (`K_SERVICE` set).
+- Cloud SQL Private IP: pass `?private_ip=true` to dial the instance's VPC Private IP via `cloudsqlconn.WithDefaultDialOptions(cloudsqlconn.WithPrivateIP())` (requires VPC connectivity such as Direct VPC Egress or Serverless VPC Access on Cloud Run).
 - Optional message bus integration for change notifications
 
 ## Directory Structure

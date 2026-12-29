@@ -112,6 +112,20 @@ func main() {
 }
 ```
 
+#### Cloud SQL (IAM Authentication & Private IP)
+
+Set the `RDS_INSTANCE_NAME` environment variable to your Cloud SQL instance connection name (`<project>:<region>:<instance>`) to dial through the Cloud SQL Go Connector (`cloudsqlconn`).
+
+- **Automatic IAM authentication:** when `RDS_INSTANCE_NAME` is set and the database URI omits a password (e.g. `postgres:///mydb` or `postgres://localhost/mydb`), `cloudsqlconn.WithIAMAuthN()` is enabled automatically. If no username is provided, the runtime service account email is resolved from Application Default Credentials JSON (`client_email`) or the Cloud Run/GCE metadata server and formatted for PostgreSQL IAM (stripping `.gserviceaccount.com`). On Cloud Run (`K_SERVICE` set), `cloudsqlconn.WithLazyRefresh()` is added automatically.
+  - Standard user/password logins remain unchanged (`postgres://user:password@localhost/mydb`).
+  - Override auto-detection explicitly with `?iam_auth=true` or `?iam_auth=false`.
+- **Private IP (VPC) connections:** append `?private_ip=true` to dial the instance's VPC Private IP via `cloudsqlconn.WithDefaultDialOptions(cloudsqlconn.WithPrivateIP())`:
+  - `postgres:///mydb?private_ip=true` (IAM auth over Private IP)
+  - `postgres://user:password@localhost/mydb?private_ip=true` (password auth over Private IP)
+  - On Cloud Run, attach the service to the VPC (Direct VPC Egress or Serverless VPC Access).
+  - Using `?private_ip=true` or `?iam_auth=true` without `RDS_INSTANCE_NAME` returns an error.
+- **TLS:** when `sslmode` is omitted on a Cloud SQL connection, `pgx`'s redundant secondary TLS handshake is disabled because `cloudsqlconn` already encrypts traffic via TLS 1.3/mTLS. An explicit `?sslmode=...` parameter is still honored.
+
 #### Defining an Entity
 
 Entities are structs that implement the `yaaf-common.Entity` interface.
